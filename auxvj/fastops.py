@@ -52,6 +52,18 @@ def add_weighted(a: np.ndarray, b: np.ndarray, beta: float) -> np.ndarray:
     return np.clip(a.astype(np.float32) + b.astype(np.float32) * beta, 0, 255).astype(np.uint8)
 
 
+def blend(a: np.ndarray, b: np.ndarray, t: float) -> np.ndarray:
+    """Linear crossfade from a to b, t in 0..1."""
+    if t <= 0.001:
+        return a
+    if t >= 0.999:
+        return b
+    if HAVE_CV2:
+        return cv2.addWeighted(a, 1.0 - t, b, t, 0.0)
+    return (a.astype(np.float32) * (1.0 - t)
+            + b.astype(np.float32) * t).astype(np.uint8)
+
+
 def gray_to_bgr(a: np.ndarray) -> np.ndarray:
     if HAVE_CV2:
         return cv2.cvtColor(a, cv2.COLOR_GRAY2BGR)

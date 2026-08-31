@@ -24,6 +24,8 @@ from .canvas import Canvas
 from .glyphs import RAMPS, GlyphAtlas, find_font
 from .menu import Menu
 from .postfx import FXConfig, PostFX
+from .recorder import Recorder
+from . import fastops
 from .scenes import SCENE_CLASSES, SCENES_BY_NAME, Context, TextScene, slug
 
 RAMP_NAMES = list(RAMPS.keys())
@@ -55,6 +57,16 @@ class App:
         self._last_phrase = 0
         self._last_section = ""
         self.section_cfg: dict = {}
+        # Scene mixer: two decks and a crossfader, like a DJ mixer. `mix` is
+        # 0 for deck A, 1 for deck B.
+        self.mixer_on = bool(args.mixer)
+        self.deck = [0, 1]
+        self.mix = 0.0
+        self._mix_from = 0.0
+        self._mix_to = 0.0
+        self._mix_t = 0.0
+        self._mix_dur = 0.0
+        self.recorder: Recorder | None = None
         self.preset_path = args.save_config or "live.toml"
         self.fade_t = 0.0
         self.prev_scene = None
@@ -106,6 +118,9 @@ class App:
 
         self.canvas = Canvas(self.atlas, self.rows, self.cols)
         self.canvas_b = Canvas(self.atlas, self.rows, self.cols)
+        # HUD and menu are composited separately when two decks are mixed,
+        # otherwise they would fade in and out with the crossfader.
+        self.canvas_ui = Canvas(self.atlas, self.rows, self.cols)
         buf_w, buf_h = self.cols * cw, self.rows * ch
         self.render_surf = self.pygame.Surface((buf_w, buf_h))
         self.buf_size = (buf_w, buf_h)
@@ -188,6 +203,8 @@ class App:
 
     @property
     def scene(self):
+        if self.mixer_on:
+            return self.scenes[self.deck[self.active_deck]]
         return self.scenes[self.scene_i]
 
     @property
@@ -203,12 +220,109 @@ class App:
     def ramp(self) -> np.ndarray:
         return self.atlas.ramp(RAMP_NAMES[self.ramp_i])
 
+    @property
+    def active_deck(self) -> int:
+        return 0 if self.mix < 0.5 else 1
+
+    def mix_bar(self, width: int = 9) -> str:
+        pos = int(round(self.mix * (width - 1)))
+        return "".join("|" if i == pos else "-" for i in range(width))
+
+    def toggle_mixer(self) -> None:
+        self.mixer_on = not self.mixer_on
+        if self.mixer_on:
+            # Deck A takes over from whatever was showing, so nothing jumps.
+            self.deck[0] = self.scene_i
+            self.deck[1] = (self.scene_i + 1) % len(self.scenes)
+            self.mix = 0.0
+            self._mix_dur = 0.0
+            self.prev_scene = None
+            self.fade_t = 0.0
+        else:
+            self.scene_i = self.deck[self.active_deck]
+        self.notify(f"mixer {'on' if self.mixer_on else 'off'}")
+
+    def cycle_deck(self, deck: int, delta: int) -> None:
+        n = len(self.scenes)
+        i = self.deck[deck]
+        for _ in range(n):
+            i = (i + delta) % n
+            if self._usable(self.scenes[i]):
+                break
+        self.deck[deck] = i
+        self.notify(f"deck {'AB'[deck]}: {self.scenes[i].name}")
+
+    def nudge_mix(self, delta: float) -> None:
+        self._mix_dur = 0.0                     # a manual move cancels any fade
+        self.mix = float(np.clip(self.mix + delta, 0.0, 1.0))
+
+    def start_crossfade(self, to_deck: int, duration: float | None = None) -> None:
+        """Ride the crossfader over to a deck, over one bar by default."""
+        f = self.analyzer.get()
+        if duration is None:
+            duration = (4 * 60.0 / f.bpm) if f.bpm > 0 else 2.0
+        self._mix_from = self.mix
+        self._mix_to = float(to_deck)
+        self._mix_t = 0.0
+        self._mix_dur = max(0.05, duration)
+
+    def _advance_mix(self, dt: float) -> None:
+        if self._mix_dur <= 0.0:
+            return
+        self._mix_t += dt
+        k = min(1.0, self._mix_t / self._mix_dur)
+        k = k * k * (3.0 - 2.0 * k)             # smoothstep
+        self.mix = self._mix_from + (self._mix_to - self._mix_from) * k
+        if self._mix_t >= self._mix_dur:
+            self.mix = self._mix_to
+            self._mix_dur = 0.0
+
+    def rec_status(self) -> str:
+        r = self.recorder
+        if r is None or not r.active:
+            return "off"
+        drop = f" -{r.dropped}" if r.dropped else ""
+        return f"REC {int(r.elapsed // 60):d}:{int(r.elapsed % 60):02d}{drop}"
+
+    def toggle_recording(self) -> None:
+        if self.recorder is not None and self.recorder.active:
+            path = self.recorder.stop()
+            if self.recorder.error:
+                self.notify(f"rec error: {self.recorder.error}"[:60])
+                print(f"[aux] recording failed: {self.recorder.error}", file=sys.stderr)
+            else:
+                self.notify(f"saved {os.path.basename(path or '')}")
+                print(f"[aux] recording saved to {path}"
+                      f"  ({self.recorder.frames} frames, {self.recorder.dropped} dropped)")
+            self.recorder = None
+            return
+        w, h = self.buf_size
+        self.recorder = Recorder(
+            w, h, fps=self.args.rec_fps,
+            audio_target=getattr(self.source, "target", None),
+            out_dir=self.args.rec_dir, scale=self.args.rec_scale,
+        )
+        if self.recorder.start():
+            self.notify("recording")
+            print(f"[aux] recording to {self.recorder.path}")
+        else:
+            self.notify(f"rec failed: {self.recorder.error}"[:60])
+            print(f"[aux] {self.recorder.error}", file=sys.stderr)
+            self.recorder = None
+
     def notify(self, msg: str) -> None:
         self.status_msg = msg
         self.status_until = time.monotonic() + 1.6
 
     def set_scene(self, i: int, fade: bool = True, announce: bool = True) -> None:
         i %= len(self.scenes)
+        if self.mixer_on:
+            # With the mixer up, "the scene" means whichever deck is audible.
+            self.deck[self.active_deck] = i
+            self._last_switch = time.monotonic()
+            if announce:
+                self.notify(f"deck {'AB'[self.active_deck]}: {self.scenes[i].name}")
+            return
         if i == self.scene_i:
             return
         if fade:
@@ -244,6 +358,19 @@ class App:
     def _pick_next(self, pool: list[int] | None = None, announce: bool = False) -> None:
         """Move on, skipping camera scenes when there's no camera. `pool`
         restricts the choice to the scenes this section prefers."""
+        if self.mixer_on:
+            # Cue the next scene on the idle deck, then ride the fader across.
+            target = 1 - self.active_deck
+            options = [i for i in (pool or range(len(self.scenes)))
+                       if self._usable(self.scenes[i]) and i != self.deck[self.active_deck]]
+            if not options:
+                options = [i for i in range(len(self.scenes))
+                           if self._usable(self.scenes[i]) and i != self.deck[self.active_deck]]
+            if options:
+                self.deck[target] = int(self.ctx.rng.choice(options))
+                self.start_crossfade(target)
+                self._last_switch = time.monotonic()
+            return
         if pool:
             choices = [i for i in pool if i != self.scene_i and self._usable(self.scenes[i])]
             if choices:
@@ -291,6 +418,32 @@ class App:
         idx, fg = canvas.resolve(self.ramp, self.lut, gamma=self.gamma)
         return self.atlas.compose(idx, fg)
 
+    def _draw_ui_layer(self, frame: np.ndarray, f: Features) -> np.ndarray:
+        """Composite HUD and menu over an already-blended frame."""
+        self.canvas_ui.clear()
+        self.draw_hud(self.canvas_ui, f)
+        self.menu.draw(self.canvas_ui)
+        if not (self.canvas_ui.ov_idx >= 0).any():
+            return frame
+        rect = self.menu.last_rect
+        if rect is not None:
+            cw, ch = self.atlas.pixel_size
+            y, x, h, w = rect
+            frame = frame.copy()
+            frame[y * ch:(y + h) * ch, x * cw:(x + w) * cw] = (
+                frame[y * ch:(y + h) * ch, x * cw:(x + w) * cw] * 0.12
+            ).astype(np.uint8)
+        idx, fg = self.canvas_ui.resolve(self.ramp, self.lut, gamma=self.gamma)
+        return np.maximum(frame, self.atlas.compose(idx, fg))
+
+    def _render_mixed(self, dt: float, f: Features) -> np.ndarray:
+        self._advance_mix(dt)
+        a = self._render_scene(self.scenes[self.deck[0]], self.canvas, dt, f)
+        if self.mix <= 0.001:
+            return a
+        b = self._render_scene(self.scenes[self.deck[1]], self.canvas_b, dt, f)
+        return fastops.blend(a, b, self.mix)
+
     def _hud_lines(self, f: Features) -> list[str]:
         fps = (len(self._fps_hist) / sum(self._fps_hist)) if self._fps_hist else 0.0
         bpm = f"{f.bpm:5.1f}" if f.bpm > 0 else "  -- "
@@ -315,7 +468,13 @@ class App:
             f"rms:{f.rms:4.2f}  bass:{f.bass:4.2f}  high:{f.high:4.2f}",
             f"vibe:{sec:<7} tension:{'|' * int(f.tension * 12):<12} "
             f"{'DROP' if f.since_drop < 2.0 else ''}",
-        ]
+        ] + ([
+            f"A:{self.scenes[self.deck[0]].name:<10}{self.mix_bar()}"
+            f"  B:{self.scenes[self.deck[1]].name:<10}"
+            + (f"  {self.rec_status()}" if self.rec_status() != "off" else "")
+        ] if self.mixer_on else (
+            [self.rec_status()] if self.rec_status() != "off" else []
+        ))
 
     def draw_hud(self, canvas: Canvas, f: Features) -> None:
         """`off` draws nothing at all -- that is the mode to project."""
@@ -343,7 +502,12 @@ class App:
         elif K.K_1 <= key <= K.K_9:
             i = key - K.K_1
             if i < len(self.scenes):
-                self.set_scene(i)
+                if self.mixer_on and (mods & K.KMOD_SHIFT):
+                    self.deck[1 - self.active_deck] = i
+                    self.notify(f"cued {self.scenes[i].name} on "
+                                f"deck {'AB'[1 - self.active_deck]}")
+                else:
+                    self.set_scene(i)
         elif key in (K.K_RIGHT, K.K_n):
             self.next_scene(1)
         elif key in (K.K_LEFT, K.K_p):
@@ -414,11 +578,29 @@ class App:
             self.gamma = 1.0 if self.gamma != 1.0 else 0.7
             self.notify(f"gamma {self.gamma:.2f}")
         elif key == K.K_u:
-            self.hue = (self.hue + 0.08) % 1.0
-            self.notify(f"hue {self.hue:.2f}")
+            if mods & K.KMOD_SHIFT:
+                self.hue = 0.0
+                self.notify("hue reset")
+            else:
+                self.hue = (self.hue + 0.08) % 1.0
+                self.notify(f"hue {self.hue:.2f}")
         elif key == K.K_r:
-            self.hue = 0.0
-            self.notify("hue reset")
+            self.toggle_recording()
+        elif key == K.K_0:
+            self.toggle_mixer()
+        elif key == K.K_SEMICOLON:
+            self.nudge_mix(-0.12)
+        elif key == K.K_QUOTE:
+            self.nudge_mix(0.12)
+        elif key == K.K_BACKSLASH:
+            if self.mixer_on:
+                self._mix_dur = 0.0
+                self.mix = 0.0 if self.mix >= 0.5 else 1.0
+                self.notify(f"cut to deck {'AB'[self.active_deck]}")
+        elif key == K.K_SLASH:
+            if self.mixer_on:
+                self.start_crossfade(1 - self.active_deck)
+                self.notify("crossfading")
         elif key == K.K_s:
             step = -0.1 if mods & K.KMOD_SHIFT else 0.1
             self.analyzer.sensitivity = float(np.clip(self.analyzer.sensitivity + step, 0.3, 3.0))
@@ -506,6 +688,21 @@ class App:
         self.prev_scene = None
         self.fade_t = 0.0
 
+        by_name = {sc.name: i for i, sc in enumerate(self.scenes)}
+        mx = cfg.get("mixer.enabled")
+        if mx is not None:
+            self.mixer_on = bool(mx)
+        for slot, key in ((0, "mixer.deck_a"), (1, "mixer.deck_b")):
+            nm = cfg.get(key)
+            if nm in by_name:
+                self.deck[slot] = by_name[nm]
+        self.deck = [min(d, len(self.scenes) - 1) for d in self.deck]
+        for key, dest in (("recording.fps", "rec_fps"), ("recording.scale", "rec_scale"),
+                          ("recording.dir", "rec_dir")):
+            val = cfg.get(key)
+            if val not in (None, ""):
+                setattr(self.args, dest, val)
+
         cols = cfg.get("display.cols")
         if cols is not None and int(cols) != self.args.cols:
             self.args.cols = int(cols)
@@ -549,6 +746,16 @@ class App:
                 "videos": list(self.ctx.videos),
                 "messages": list(self.ctx.messages),
             },
+        }
+        data["mixer"] = {
+            "enabled": bool(self.mixer_on),
+            "deck_a": self.scenes[self.deck[0]].name,
+            "deck_b": self.scenes[self.deck[1]].name,
+        }
+        data["recording"] = {
+            "fps": int(self.args.rec_fps),
+            "scale": str(self.args.rec_scale or ""),
+            "dir": str(self.args.rec_dir or ""),
         }
         texts = {sc.name: sc.message for sc in self.scenes if isinstance(sc, TextScene)}
         if texts:
@@ -628,6 +835,18 @@ class App:
                 self.fade_t = 0.0          # the menu draws on the resolved grid
                 self.prev_scene = None
 
+            if self.mixer_on:
+                frame = self._render_mixed(dt, f)
+                frame = self.fx.apply(frame, beat_pulse=f.beat_pulse, energy=f.energy)
+                frame = self._draw_ui_layer(frame, f)
+                if self.recorder is not None:
+                    self.recorder.offer(frame)
+                pygame.surfarray.blit_array(self.render_surf, frame.swapaxes(0, 1))
+                pygame.transform.scale(self.render_surf, (self.win_w, self.win_h), self.screen)
+                pygame.display.flip()
+                clock.tick(self.args.fps)
+                continue
+
             frame = self._render_scene(self.scene, self.canvas, dt, f)
             if self.fade_t > 0.0 and self.prev_scene is not None:
                 self.fade_t -= dt
@@ -646,6 +865,8 @@ class App:
                 frame = self.atlas.compose(idx, fg)
 
             frame = self.fx.apply(frame, beat_pulse=f.beat_pulse, energy=f.energy)
+            if self.recorder is not None:
+                self.recorder.offer(frame)
 
             pygame.surfarray.blit_array(self.render_surf, frame.swapaxes(0, 1))
             pygame.transform.scale(self.render_surf, (self.win_w, self.win_h), self.screen)
@@ -656,6 +877,9 @@ class App:
         return 0
 
     def shutdown(self) -> None:
+        if self.recorder is not None and self.recorder.active:
+            path = self.recorder.stop()
+            print(f"[aux] recording saved to {path}")
         try:
             self.analyzer.stop()
             self.source.stop()
@@ -708,6 +932,13 @@ def build_parser() -> argparse.ArgumentParser:
     a("--no-auto", action="store_true", help="disable automatic scene switching")
     a("--switch-phrases", type=int, default=2, help="phrases (16 beats) between switches")
     a("--switch-seconds", type=float, default=25.0, help="fallback switch interval")
+    a("--mixer", action="store_true",
+      help="start with the two-deck scene mixer enabled")
+    a("--record", action="store_true", help="start recording immediately")
+    a("--rec-fps", type=int, default=30, help="recording frame rate (default 30)")
+    a("--rec-dir", default=None, help="where recordings go (default ~/Videos/aux)")
+    a("--rec-scale", default=None, metavar="WxH",
+      help="scale recordings, e.g. 1280x720, to keep the encoder light")
     a("--no-fx", action="store_true", help="disable post-processing")
     a("--hud", default="min", choices=["off", "min", "full"],
       help="off = nothing drawn over the visuals; min = brief messages when you "
@@ -730,19 +961,23 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-KEYS_HELP = """
+KEYS_HELP = r"""
 live controls:
-  1-7          select scene            n / p, arrows   next / previous scene
-  space        toggle auto-switching   m / M           cycle the scene's own modes
-  [ / ]        palette                 , / .           density ramp
-  u / r        hue shift / reset       g               gamma toggle
-  c            camera on/off           x / t           post-fx / trails
-  b / B        brighter / dimmer       w               save preset
-  v / V        next / prev video clip
-  - / =        grid resolution         s / S           sensitivity up/down
-  h            HUD: min -> full -> off f               fullscreen
-  tab          preset / look menu
-  q, esc       quit
+  1-9            select a scene          n / p, arrows   next / previous scene
+  space          auto-switching on/off   m / M           cycle a scene's modes
+  [ / ]          palette                 , / .           density ramp
+  b / B          brighter / dimmer       g               gamma toggle
+  u / U          hue shift / reset       s / S           audio sensitivity
+  c              camera on/off           v / V           next / prev video clip
+  x / t          post-fx / trails        - / =           grid resolution
+  h              HUD: min, full, off     f               fullscreen
+  tab            preset / look menu      w               quick-save preset
+  r              record on/off           q, esc          quit
+
+scene mixer (two decks and a crossfader):
+  0              mixer on/off            ; / '           crossfader toward A / B
+  \              hard cut to other deck  /               crossfade over one bar
+  shift+1-9      cue a scene on the idle deck
 """
 
 
@@ -865,5 +1100,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[aux] scenes: {', '.join(s.name for s in app.scenes)}")
     tgt = getattr(app.source, "target", None)
     print(f"[aux] audio: {app.source.name}" + (f"  <- {tgt}" if tgt else ""))
-    print("[aux] h = HUD, w = save preset, q = quit")
+    if args.record:
+        app.toggle_recording()
+    print("[aux] h = HUD, tab = menu, r = record, 0 = mixer, q = quit")
     return app.run()

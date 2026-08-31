@@ -32,6 +32,8 @@ class Menu:
         self.buffer = ""
         self.message = ""
         self.presets: list[tuple[str, str]] = []
+        #: (y, x, h, w) of the panel as last drawn, for the mixed render path.
+        self.last_rect: tuple[int, int, int, int] | None = None
 
     # -- state ------------------------------------------------------------
     def toggle(self) -> None:
@@ -49,6 +51,10 @@ class Menu:
             ("load", "load preset", f"{len(list_presets())} available"),
             ("saveas", "save preset as...", ""),
             ("newtext", "new text scene...", ""),
+            ("mixer", "scene mixer", "on" if a.mixer_on else "off"),
+            ("deckb", "deck B", a.scenes[a.deck[1]].name if a.mixer_on else "-"),
+            ("mix", "crossfader", a.mix_bar() if a.mixer_on else "-"),
+            ("record", "recording", a.rec_status()),
             ("save", "overwrite", cur),
             ("palette", "palette", palette.PALETTE_NAMES[a.palette_i]),
             ("ramp", "ramp", RAMP_NAMES[a.ramp_i]),
@@ -161,6 +167,14 @@ class Menu:
             a.fx.reset()
         elif key == "scene":
             a.next_scene(d)
+        elif key == "mixer":
+            a.toggle_mixer()
+        elif key == "deckb":
+            if a.mixer_on:
+                a.cycle_deck(1, d)
+        elif key == "mix":
+            if a.mixer_on:
+                a.nudge_mix(0.1 * d)
 
     def _activate(self) -> None:
         a = self.app
@@ -199,6 +213,8 @@ class Menu:
                 self.message = f"saved {os.path.basename(written)}"
             except Exception as exc:
                 self.message = f"save failed: {exc}"
+        elif key == "record":
+            a.toggle_recording()
         elif key == "close":
             self.open = False
         else:
@@ -207,6 +223,7 @@ class Menu:
     # -- drawing ----------------------------------------------------------
     def draw(self, canvas) -> None:
         if not self.open:
+            self.last_rect = None
             return
         rows, cols = canvas.rows, canvas.cols
         if self.mode == "load":
@@ -236,6 +253,7 @@ class Menu:
         y0 = max(0, (rows - h) // 2)
         x0 = max(0, (cols - w) // 2)
 
+        self.last_rect = (y0, x0, h, w)
         # Dim what is behind the panel so the text stays readable over any scene.
         canvas.inten[y0:y0 + h, x0:x0 + w] *= 0.10
 

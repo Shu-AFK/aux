@@ -135,11 +135,12 @@ mixer.
 | `space` | auto-switching on/off | `m` / `M` | cycle that scene's own modes |
 | `[` `]` | palette | `,` `.` | character ramp |
 | `b` / `B` | brighter / dimmer | `g` | gamma toggle |
-| `u` / `r` | hue shift / reset | `s` / `S` | audio sensitivity |
+| `u` / `U` | hue shift / reset | `s` / `S` | audio sensitivity |
 | `c` | camera on/off | `v` / `V` | next / previous video clip |
 | `x` / `t` | post-FX / trails | `-` `=` | grid resolution |
 | `h` | HUD: min, full, off | `w` | quick-save preset |
 | **`tab`** | **preset / look menu** | | (load, save, new text scene) |
+| `r` | **record on/off** | `0` | **scene mixer on/off** |
 | `f` | fullscreen | `q`, `esc` | quit |
 
 Auto-switching changes scene on a **16 beat phrase boundary** when the tempo is
@@ -161,6 +162,49 @@ Three HUD levels, cycled with `h` or set with `--hud`:
 ./aux --clean            # pure visuals
 ./aux --hud full         # everything, for setting up
 ```
+
+## The scene mixer
+
+Press `0` for two decks and a crossfader, the way a DJ mixer works. Both scenes
+render at once and the fader blends between them, so you can bring a scene in
+gradually instead of cutting.
+
+| key | action |
+|---|---|
+| `0` | mixer on/off |
+| `;` / `'` | crossfader toward deck A / deck B |
+| `\` | hard cut to the other deck |
+| `/` | crossfade to the other deck over one bar |
+| `1`-`9` | set the scene on the **audible** deck |
+| `shift`+`1`-`9` | cue a scene on the **idle** deck |
+
+With the mixer up, automatic switching changes too: instead of a fixed
+crossfade, it cues the next scene on the idle deck and rides the fader across
+over exactly one bar, so transitions land on the music.
+
+Deck assignments and the mixer state are saved with the preset.
+
+## Recording your set
+
+Press `r`. It writes an MP4 to `~/Videos/aux/` with the visuals as video and the
+music as the audio track, pulled from the same source the visualiser listens to,
+so nothing needs routing or syncing by hand.
+
+```bash
+./aux --record                      # start recording at launch
+./aux --rec-fps 60                  # default is 30
+./aux --rec-scale 1280x720          # scale down to keep the encoder light
+./aux --rec-dir ~/sets              # somewhere else
+```
+
+Encoding runs on a background thread behind a bounded queue. If the encoder
+falls behind, frames are **dropped rather than allowed to block the render
+loop**: a stuttering recording is a nuisance, stuttering visuals in front of a
+room are not. The HUD shows elapsed time and the dropped count while recording.
+
+Requires `ffmpeg`. At a 160x51 grid, 30 fps recording with x264 `veryfast` runs
+alongside 60 fps output with frames to spare; raise `--rec-fps` or drop
+`--rec-scale` if your machine has the headroom.
 
 ## Scenes
 
