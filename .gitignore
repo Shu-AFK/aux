@@ -1,0 +1,71 @@
+# --- Python -----------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+pip-wheel-metadata/
+
+# --- virtualenv -------------------------------------------------------------
+# Recreate with ./setup.sh
+.venv/
+venv/
+env/
+ENV/
+
+# --- tooling caches ---------------------------------------------------------
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pytype/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+
+# --- editors and OS ---------------------------------------------------------
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# --- aux: generated media ---------------------------------------------------
+# docs/logo.png IS tracked; the README embeds it. Only the throwaway palette
+# comparison sheet from `tools/make_logo.py --variants` is ignored.
+docs/_variants.png
+docs/*.tmp.png
+
+# Screenshots and captures taken while tuning a look.
+/screenshots/
+/captures/
+*.mkv
+*.webm
+
+# --- aux: local content -----------------------------------------------------
+# Video clips for the `video` scene. Point content.videos at these; they are
+# usually large and personal, so they stay out of the repository.
+/clips/
+/videos/
+/media/
+
+# --- aux: local presets -----------------------------------------------------
+# presets/default.toml is tracked as the documented example. Presets written by
+# the `w` key normally land in ~/.config/aux, but if you save one into the
+# repository these keep it local.
+/live.toml
+/*.local.toml
+presets/*.local.toml
+
+# --- scratch ----------------------------------------------------------------
+*.log
+/tmp/
+/scratch/

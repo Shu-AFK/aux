@@ -1,0 +1,65 @@
+# aux preset -- balanced starting point.
+#
+# Run it with:   ./aux --config default
+# Overwrite it from a running session with the `w` key.
+
+[display]
+cols = 160
+cell = 16
+fullscreen = false
+brightness = 1.0
+gamma = 1.0
+fps = 60
+
+[look]
+palette = "synthwave"
+ramp = "classic"
+hud = "min"
+
+[look.fx]
+enabled = true
+trails = 0.6
+bloom = 0.55
+scanlines = 0.14
+chroma = 0.6
+vignette = 0.35
+
+[audio]
+target = ""          # empty = the monitor of your default sink
+sensitivity = 1.0
+
+[camera]
+enabled = true
+index = 0
+
+[scenes]
+enabled = ["tunnel", "spectrum", "camera", "ridges", "rings",
+           "kaleido", "plasma", "matrix", "starfield", "waveform",
+           "life", "banner", "video"]
+start = "tunnel"
+auto = true
+switch_phrases = 2
+switch_seconds = 25.0
+
+[content]
+videos = []                                   # files, folders or globs
+messages = ["AUX", "{bpm} BPM", "{section}"]
+
+# Each part of the track can take its own look. Anything omitted is left alone.
+# A drop always cuts to a new scene from its own list, on the beat it lands.
+[sections.break]
+palette = "ice"
+scenes = ["plasma", "waveform", "life"]
+
+[sections.build]
+palette = "fire"
+scenes = ["rings", "kaleido", "ridges"]
+
+[sections.drop]
+palette = "infrared"
+brightness = 1.2
+scenes = ["tunnel", "starfield", "matrix", "kaleido"]
+
+[sections.groove]
+palette = "synthwave"
+scenes = ["tunnel", "spectrum", "ridges", "camera", "matrix"]
