@@ -22,8 +22,9 @@ from .audio import list_monitor_sources, make_source
 from .camera import Camera, list_cameras
 from .canvas import Canvas
 from .glyphs import RAMPS, GlyphAtlas, find_font
+from .menu import Menu
 from .postfx import FXConfig, PostFX
-from .scenes import SCENE_CLASSES, SCENES_BY_NAME, Context
+from .scenes import SCENE_CLASSES, SCENES_BY_NAME, Context, TextScene, slug
 
 RAMP_NAMES = list(RAMPS.keys())
 FADE_TIME = 0.55
@@ -157,7 +158,14 @@ class App:
                 print(f"[config] unknown scene(s): {', '.join(unknown)}", file=sys.stderr)
             if picked:
                 classes = picked
-        self.scenes = [cls(self.ctx, self.rows, self.cols) for cls in classes]
+        # Drop scenes that cannot work in this session, so the number keys stay
+        # dense and nothing in the rotation is a dead screen.
+        usable = [c for c in classes if c.available(self.ctx)]
+        skipped = [c.name for c in classes if c not in usable]
+        if skipped:
+            print(f"[aux] not available, skipped: {', '.join(skipped)}", file=sys.stderr)
+        self.scenes = [cls(self.ctx, self.rows, self.cols) for cls in (usable or classes)]
+        self.scenes += self._build_text_scenes(cfg.text_scenes if cfg else {})
         self.section_cfg = cfg.sections if cfg else {}
         start = 0
         if self.args.scene:
@@ -171,6 +179,7 @@ class App:
             if k != "enabled" and hasattr(fxc, k):
                 setattr(fxc, k, float(v))
         self.fx = PostFX(fxc)
+        self.menu = Menu(self)
 
     # -- helpers ---------------------------------------------------------
     @property
@@ -324,6 +333,11 @@ class App:
         pygame = self.pygame
         K = pygame
 
+        # The menu takes precedence while open, so Esc backs out of it rather
+        # than quitting the app.
+        if self.menu.handle_key(key, mods, pygame):
+            return
+
         if key in (K.K_ESCAPE, K.K_q):
             self.running = False
         elif K.K_1 <= key <= K.K_9:
@@ -410,6 +424,93 @@ class App:
             self.analyzer.sensitivity = float(np.clip(self.analyzer.sensitivity + step, 0.3, 3.0))
             self.notify(f"sensitivity {self.analyzer.sensitivity:.2f}")
 
+    def _build_text_scenes(self, entries: dict) -> list:
+        """Instantiate the user-defined text scenes from a preset."""
+        out = []
+        for name, message in entries.items():
+            try:
+                out.append(TextScene(self.ctx, self.rows, self.cols,
+                                     label=str(name), message=str(message)))
+            except Exception as exc:
+                print(f"[config] bad text scene {name!r}: {exc}", file=sys.stderr)
+        return out
+
+    def add_text_scene(self, message: str) -> str:
+        """Create a text scene live and switch to it. Returns its name."""
+        message = (message or "").strip()
+        if not message:
+            return ""
+        name = slug(message, {sc.name for sc in self.scenes})
+        scene = TextScene(self.ctx, self.rows, self.cols, label=name, message=message)
+        self.scenes.append(scene)
+        self.set_scene(len(self.scenes) - 1)
+        return name
+
+    def apply_config(self, cfg: Config) -> None:
+        """Apply a preset to the running session, without a restart."""
+        self.config = cfg
+
+        pal = cfg.get("look.palette")
+        if pal in palette.PALETTE_NAMES:
+            self.palette_i = palette.PALETTE_NAMES.index(pal)
+        ramp = cfg.get("look.ramp")
+        if ramp in RAMP_NAMES:
+            self.ramp_i = RAMP_NAMES.index(ramp)
+        hud = cfg.get("look.hud")
+        if hud in HUD_MODES:
+            self.hud_i = HUD_MODES.index(hud)
+
+        for key, attr in (("display.brightness", "brightness"), ("display.gamma", "gamma")):
+            val = cfg.get(key)
+            if val is not None:
+                setattr(self, attr, float(val))
+        sens = cfg.get("audio.sensitivity")
+        if sens is not None:
+            self.analyzer.sensitivity = float(sens)
+
+        fx_on = cfg.get("look.fx.enabled")
+        if fx_on is not None:
+            self.fx.cfg.enabled = bool(fx_on)
+        for k, v in cfg.fx.items():
+            if k != "enabled" and hasattr(self.fx.cfg, k):
+                setattr(self.fx.cfg, k, float(v))
+        self.fx.reset()
+
+        auto = cfg.get("scenes.auto")
+        if auto is not None:
+            self.auto = bool(auto)
+        for key, dest in (("scenes.switch_phrases", "switch_phrases"),
+                          ("scenes.switch_seconds", "switch_seconds")):
+            val = cfg.get(key)
+            if val is not None:
+                setattr(self.args, dest, val)
+
+        self.ctx.videos = cfg.videos
+        self.ctx.messages = cfg.messages
+        self.section_cfg = cfg.sections
+        self._last_section = ""
+
+        # Rebuild the rotation. Scene objects hold grid-sized state, so they are
+        # recreated rather than reconfigured.
+        classes = SCENE_CLASSES
+        names = cfg.enabled_scenes
+        if names:
+            picked = [SCENES_BY_NAME[n] for n in names if n in SCENES_BY_NAME]
+            if picked:
+                classes = picked
+        usable = [c for c in classes if c.available(self.ctx)] or classes
+        current = self.scene.name
+        self.scenes = [c(self.ctx, self.rows, self.cols) for c in usable]
+        self.scenes += self._build_text_scenes(cfg.text_scenes)
+        self.scene_i = next((i for i, sc in enumerate(self.scenes) if sc.name == current), 0)
+        self.prev_scene = None
+        self.fade_t = 0.0
+
+        cols = cfg.get("display.cols")
+        if cols is not None and int(cols) != self.args.cols:
+            self.args.cols = int(cols)
+            self._relayout()
+
     def current_preset(self) -> dict:
         """Everything needed to reproduce what is on screen right now."""
         fx = self.fx.cfg
@@ -449,6 +550,12 @@ class App:
                 "messages": list(self.ctx.messages),
             },
         }
+        texts = {sc.name: sc.message for sc in self.scenes if isinstance(sc, TextScene)}
+        if texts:
+            data["text"] = texts
+            # Built-in scenes only; text scenes are restored from [text].
+            data["scenes"]["enabled"] = [sc.name for sc in self.scenes
+                                         if not isinstance(sc, TextScene)]
         if self.section_cfg:
             data["sections"] = self.section_cfg
         return data
@@ -517,6 +624,10 @@ class App:
             self._apply_section(f)
             self._auto_switch(f)
 
+            if self.menu.open:
+                self.fade_t = 0.0          # the menu draws on the resolved grid
+                self.prev_scene = None
+
             frame = self._render_scene(self.scene, self.canvas, dt, f)
             if self.fade_t > 0.0 and self.prev_scene is not None:
                 self.fade_t -= dt
@@ -530,6 +641,7 @@ class App:
                 # HUD only outside a transition, so it never ghosts.
                 self.canvas.clear_overlay()
                 self.draw_hud(self.canvas, f)
+                self.menu.draw(self.canvas)
                 idx, fg = self.canvas.resolve(self.ramp, self.lut, gamma=self.gamma)
                 frame = self.atlas.compose(idx, fg)
 
@@ -629,6 +741,7 @@ live controls:
   v / V        next / prev video clip
   - / =        grid resolution         s / S           sensitivity up/down
   h            HUD: min -> full -> off f               fullscreen
+  tab          preset / look menu
   q, esc       quit
 """
 

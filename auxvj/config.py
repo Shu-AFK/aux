@@ -82,6 +82,12 @@ class Config:
         return list(self.get("content.messages", []) or [])
 
     @property
+    def text_scenes(self) -> dict:
+        """name -> message, for user-defined text scenes."""
+        raw = self.get("text", {}) or {}
+        return {str(k): str(v) for k, v in raw.items() if isinstance(v, (str, int, float))}
+
+    @property
     def sections(self) -> dict:
         """section name -> {palette, ramp, scenes, brightness}."""
         raw = self.get("sections", {}) or {}

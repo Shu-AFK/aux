@@ -35,6 +35,16 @@ class Scene:
     #: Short line shown in the HUD.
     blurb = ""
 
+    @classmethod
+    def available(cls, ctx: "Context") -> bool:
+        """Whether this scene can do anything useful in this session.
+
+        A scene that answers False is left out of the rotation entirely rather
+        than showing a placeholder, so the number keys stay dense and
+        auto-switching never lands on a dead screen.
+        """
+        return True
+
     def __init__(self, ctx: Context, rows: int, cols: int):
         self.ctx = ctx
         self.rows = rows

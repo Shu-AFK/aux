@@ -33,9 +33,9 @@ enabled = true
 index = 0
 
 [scenes]
-enabled = ["tunnel", "spectrum", "camera", "ridges", "rings",
-           "kaleido", "plasma", "matrix", "starfield", "waveform",
-           "life", "banner", "video"]
+enabled = ["tunnel", "spectrum", "camera", "grid", "rings", "strobe",
+           "glitch", "ridges", "kaleido", "contours", "plasma", "matrix",
+           "starfield", "waveform", "hexdump", "life", "banner", "video"]
 start = "tunnel"
 auto = true
 switch_phrases = 2
@@ -45,6 +45,12 @@ switch_seconds = 25.0
 videos = []                                   # files, folders or globs
 messages = ["AUX", "{bpm} BPM", "{section}"]
 
+# User-defined text scenes. Each key becomes a scene of its own, showing that
+# text. Add them here, or from the menu with Tab -> new text scene.
+# [text]
+# setname = "NIGHTSHIFT"
+# lasttune = "LAST TRACK"
+
 # Each part of the track can take its own look. Anything omitted is left alone.
 # A drop always cuts to a new scene from its own list, on the beat it lands.
 [sections.break]
@@ -53,13 +59,13 @@ scenes = ["plasma", "waveform", "life"]
 
 [sections.build]
 palette = "fire"
-scenes = ["rings", "kaleido", "ridges"]
+scenes = ["rings", "kaleido", "ridges", "contours"]
 
 [sections.drop]
 palette = "infrared"
 brightness = 1.2
-scenes = ["tunnel", "starfield", "matrix", "kaleido"]
+scenes = ["tunnel", "starfield", "strobe", "glitch", "grid"]
 
 [sections.groove]
 palette = "synthwave"
-scenes = ["tunnel", "spectrum", "ridges", "camera", "matrix"]
+scenes = ["tunnel", "spectrum", "ridges", "camera", "matrix", "grid"]

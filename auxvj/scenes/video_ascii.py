@@ -20,6 +20,11 @@ class VideoAscii(Scene):
     name = "video"
     blurb = "your clips as ascii"
 
+    @classmethod
+    def available(cls, ctx) -> bool:
+        """Only offered when clips are actually configured and present."""
+        return bool(expand_paths(ctx.videos))
+
     def setup(self) -> None:
         self.player: VideoPlayer | None = None
         self.mode_i = 0

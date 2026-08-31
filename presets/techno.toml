@@ -1,0 +1,66 @@
+# aux preset -- hard techno.
+#
+# Colder and more geometric than the default: near-monochrome palettes, harder
+# post-FX, and a rotation built from the machine-like scenes. Tuned for the
+# 140-165 BPM range.
+#
+# Run it with:   ./aux --config techno
+
+[display]
+cols = 150
+cell = 16
+fullscreen = false
+brightness = 1.15
+gamma = 0.9
+fps = 60
+
+[look]
+palette = "concrete"
+ramp = "classic"
+hud = "min"
+
+[look.fx]
+enabled = true
+trails = 0.45        # shorter than default: techno wants hard edges, not smear
+bloom = 0.35
+scanlines = 0.20
+chroma = 0.9
+vignette = 0.45
+
+[audio]
+target = ""
+sensitivity = 1.1
+
+[camera]
+enabled = false      # keep the room out of it
+
+[scenes]
+enabled = ["grid", "strobe", "glitch", "hexdump", "contours",
+           "tunnel", "spectrum", "matrix", "rings", "ridges"]
+start = "grid"
+auto = true
+switch_phrases = 2
+switch_seconds = 20.0
+
+[content]
+videos = []
+messages = ["{bpm} BPM", "{section}"]
+
+# Each part of the track gets its own look.
+[sections.break]
+palette = "void"
+ramp = "minimal"
+scenes = ["contours", "hexdump", "ridges"]
+
+[sections.build]
+palette = "rust"
+scenes = ["rings", "glitch", "tunnel"]
+
+[sections.drop]
+palette = "blood"
+brightness = 1.35
+scenes = ["strobe", "grid", "glitch", "matrix"]
+
+[sections.groove]
+palette = "concrete"
+scenes = ["grid", "hexdump", "matrix", "spectrum", "tunnel"]

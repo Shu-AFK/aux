@@ -138,7 +138,8 @@ mixer.
 | `u` / `r` | hue shift / reset | `s` / `S` | audio sensitivity |
 | `c` | camera on/off | `v` / `V` | next / previous video clip |
 | `x` / `t` | post-FX / trails | `-` `=` | grid resolution |
-| `h` | HUD: min, full, off | `w` | **save preset** |
+| `h` | HUD: min, full, off | `w` | quick-save preset |
+| **`tab`** | **preset / look menu** | | (load, save, new text scene) |
 | `f` | fullscreen | `q`, `esc` | quit |
 
 Auto-switching changes scene on a **16 beat phrase boundary** when the tempo is
@@ -163,7 +164,7 @@ Three HUD levels, cycled with `h` or set with `--hud`:
 
 ## Scenes
 
-Thirteen of them. Keys `1` to `9` cover the first nine, and `n` / `p` reach the
+Eighteen of them. Keys `1` to `9` cover the first nine, and `n` / `p` reach the
 rest.
 
 | # | scene | camera | what it does |
@@ -171,16 +172,28 @@ rest.
 | 1 | `tunnel` | | forward tunnel; bass drives speed, mids the twist |
 | 2 | `spectrum` | | mirrored spectrum with peak-hold caps |
 | 3 | `camera` | **yes** | you, as characters: luma, edges, ghost, thresh |
-| 4 | `ridges` | | scrolling spectrum ridgelines |
+| 4 | `grid` | | infinite perspective floor grid |
 | 5 | `rings` | | shockwaves fired by every kick, plus a radar sweep |
-| 6 | `kaleido` | | mandala whose fold count follows the vibe |
-| 7 | `plasma` | | sine field warped by each frequency band |
-| 8 | `matrix` | | glyph rain; each column follows its own frequency band |
-| 9 | `starfield` | | warp stars, bursting on onsets |
-| 10 | `waveform` | | oscilloscope and stereo vectorscope |
-| 11 | `life` | | Conway's life, seeded by the drums |
-| 12 | `banner` | | big text: your messages, the BPM, the section |
-| 13 | `video` | | **your own clips** |
+| 6 | `strobe` | | hard geometric flashes locked to the beat |
+| 7 | `glitch` | | block displacement, tearing and dropped rows |
+| 8 | `ridges` | | scrolling spectrum ridgelines |
+| 9 | `kaleido` | | mandala whose fold count follows the vibe |
+| 10 | `contours` | | moving topographic isolines |
+| 11 | `plasma` | | sine field warped by each frequency band |
+| 12 | `matrix` | | glyph rain; each column follows its own frequency band |
+| 13 | `starfield` | | warp stars, bursting on onsets |
+| 14 | `waveform` | | oscilloscope and stereo vectorscope |
+| 15 | `hexdump` | | a live hex dump of the actual waveform |
+| 16 | `life` | | Conway's life, seeded by the drums |
+| 17 | `banner` | | big text: your messages, the BPM, the section |
+| 18 | `video` | | **your own clips** |
+
+Six of these lean cold and machine-like, and pair well with the harder
+palettes: `grid`, `strobe`, `glitch`, `contours`, `hexdump` and `matrix`.
+`./aux --config techno` loads a preset built around them.
+
+`hexdump` is not decoration: the bytes are the actual waveform quantised to
+0-255, scrolling in step with the tempo, with loud bytes brighter.
 
 The lissajous mode in `waveform` is useful as well as decorative: a vertical
 line means mono, a wide blob means a wide stereo image, and a hard diagonal
@@ -189,11 +202,23 @@ warns of a phase inverted channel.
 The `edges` mode of the camera scene reads best on a TV from across a room,
 because flat luminance turns to mush at a distance.
 
+> **Photosensitivity.** `strobe` flashes, and so does `glitch` to a lesser
+> degree. Flashes fire only on beats, never on subdivisions, which caps the rate
+> at roughly 2 to 3 Hz at club tempos and keeps it under the threshold usually
+> cited for photosensitive epilepsy. If you modify it, do not strobe on eighths
+> or sixteenths: at 140 BPM that is 9.3 Hz, squarely in the risky band. Drop
+> `strobe` from `scenes.enabled` if you would rather not have it at all.
+
 ### Your own video clips
 
 Point `content.videos` at files, folders or globs. Clips loop, playback speed
 follows the energy, they advance every couple of phrases, and a drop cuts
 straight to the next one. `v` and `V` step through them by hand.
+
+If no clips are configured or none are found, **the `video` scene is left out
+entirely**. It does not appear in the rotation, does not take a number key, and
+auto-switching never lands on it. The same applies to the camera scenes when no
+camera is available, so nothing in the rotation is ever a dead screen.
 
 ```toml
 [content]
@@ -266,12 +291,63 @@ Cleanly monotonic, with no hand labelling involved.
 
 ## Presets
 
+### The menu
+
+Press **`Tab`** for an on-screen menu to load, save and adjust presets without
+touching a config file or the command line. It is drawn in the character grid
+like everything else, so it works on the projected output too, and the visuals
+keep running behind it.
+
+```
++- aux ---------------------------------+
+| > load preset          3 available    |
+|   save preset as...                   |
+|   overwrite            techno.toml    |
+|   palette              concrete       |
+|   ramp                 classic        |
+|   brightness           1.15           |
+|   grid width           150            |
+|   hud                  min            |
+|   auto-switch          on             |
+|   post-fx              on             |
+|   scene                grid  (10 en.) |
+|   close menu                          |
+| arrows move/adjust  enter ok  tab close |
++---------------------------------------+
+```
+
+Arrow keys (or `hjkl`) move and adjust in place, `Enter` activates, `Esc` steps
+back and then closes. **Save preset as...** opens a name field. Loading applies
+immediately: palette, ramp, FX, the scene rotation and the per-section styling
+all change without a restart.
+
+### Making a text scene
+
+**New text scene...** in the menu opens a field, and whatever you type becomes
+its own scene in the rotation: a shout-out, the set title, a "last track" card.
+It gets its own name and its own number key, and it renders through the same
+machinery as `banner`, so it pulses on the beat and shears with the bass.
+
+Text scenes are part of the preset. Save it (`w`, or **overwrite** in the menu)
+and they come back next time. In the file they live in a `[text]` table, keyed
+by scene name, so you can also write them by hand:
+
+```toml
+[text]
+setname  = "NIGHTSHIFT"
+lasttune = "LAST TRACK"
+crew     = "SHOUT OUT TO THE CREW"
+```
+
+### The file
+
 A preset is one TOML file holding the whole look: scenes in rotation, palette,
 grid, post-FX, video clips, and the per-section styling. The intended workflow
 is to tweak it live and then save it.
 
 ```bash
-./aux --config default      # load one (a path, or a name)
+./aux --config default      # balanced starting point
+./aux --config techno       # colder, harder, built for 140-165 BPM
 ./aux --list-presets        # what is available
 ```
 
@@ -301,6 +377,8 @@ See `presets/default.toml` for a commented example of every option.
   want clean characters.
 
 Palettes: `amber phosphor synthwave ice fire mono acid ultraviolet infrared cyber`
+
+Harder, colder ones for techno: `concrete blood void rust`
 
 Ramps: `classic blocks long tech shade binary dots minimal`
 
