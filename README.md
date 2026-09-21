@@ -138,6 +138,7 @@ mixer.
 | `u` / `U` | hue shift / reset | `s` / `S` | audio sensitivity |
 | `c` | camera on/off | `v` / `V` | next / previous video clip |
 | `x` / `t` | post-FX / trails | `-` `=` | grid resolution |
+| `k` / `K` | transition style | `z` / `Z` | feedback zoom / kick punch |
 | `h` | HUD: min, full, off | `w` | quick-save preset |
 | **`tab`** | **preset / look menu** | | (load, save, new text scene) |
 | `r` | **record on/off** | `0` | **scene mixer on/off** |
@@ -146,6 +147,47 @@ mixer.
 Auto-switching changes scene on a **16 beat phrase boundary** when the tempo is
 locked, so transitions land musically instead of arbitrarily. A drop overrides
 that and cuts immediately.
+
+## Transitions
+
+Scenes hand over cell by cell on the character grid, not with a video
+crossfade. On the moving edge, characters "decode" as random bright glyphs
+before they settle.
+
+| style | what it does | length |
+|---|---|---|
+| `dissolve` | cells flip over at random | 1 bar, in beat steps |
+| `wipe` | a decoding front sweeps across, in a random direction | 1 bar, in beat steps |
+| `iris` | a circle opens from the centre, pushed out on each kick | 1 bar |
+| `glitch` | bands of rows flicker, slide sideways and flip over | 2 beats |
+| `flash` | a white flash, then a hard cut | about 0.5s |
+| `fade` | the old plain crossfade | about 0.5s |
+| `cut` | instant | none |
+
+When the tempo is locked, lengths are counted in beats. The stepped styles jump
+forward at the start of each beat and hold, so a wipe crosses the screen in four
+moves that land on the kicks.
+
+`k` cycles the style. `auto` (the default) picks one by section: dissolve in a
+break, glitch in a build, iris in a drop, wipe in the groove. The moment a drop
+lands always uses the `drop` style, a flash by default. Set them in the preset:
+
+```toml
+[transitions]
+style = "auto"
+drop = "flash"
+
+[sections.build]
+transition = "glitch"
+```
+
+The mixer uses the same styles, so the crossfader drives a wipe or iris rather
+than a fade.
+
+Palette and ramp changes blend in too. A palette change fades between the two
+colour tables, and a ramp change dissolves cell by cell. When the section
+changes, both take one bar. When you change them by hand, they take a fraction
+of a second.
 
 ### Hiding the overlay
 
@@ -174,13 +216,13 @@ gradually instead of cutting.
 | `0` | mixer on/off |
 | `;` / `'` | crossfader toward deck A / deck B |
 | `\` | hard cut to the other deck |
-| `/` | crossfade to the other deck over one bar |
+| `/` | transition to the other deck in the current style (one bar for most) |
 | `1`-`9` | set the scene on the **audible** deck |
 | `shift`+`1`-`9` | cue a scene on the **idle** deck |
 
-With the mixer up, automatic switching changes too: instead of a fixed
-crossfade, it cues the next scene on the idle deck and rides the fader across
-over exactly one bar, so transitions land on the music.
+With the mixer up, automatic switching changes too: it cues the next scene on
+the idle deck and rides the fader across using the section's transition, timed
+to the beat, so transitions land on the music.
 
 Deck assignments and the mixer state are saved with the preset.
 
@@ -417,8 +459,14 @@ See `presets/default.toml` for a commented example of every option.
 * `--brightness` matters because TVs vary enormously. Raise it if the room is
   bright.
 * `--sensitivity` can be raised for quiet or heavily compressed material.
-* `--no-fx` turns off bloom, trails, scanlines and chromatic aberration if you
-  want clean characters.
+* `--no-fx` turns off bloom, trails, scanlines, chromatic aberration, feedback
+  zoom and kick punch if you want clean characters.
+* **Feedback zoom** (`z`) scales the trails up a little every frame, so the
+  image streams out of the centre like pointing a camera at its own monitor. It
+  surges on the kick. Set `zoom` and `spin` under `[look.fx]`. It needs trails
+  on.
+* **Kick punch** (`Z`) pushes the whole picture toward the viewer on each beat.
+  Set its strength with `punch`.
 
 Palettes: `amber phosphor synthwave ice fire mono acid ultraviolet infrared cyber`
 

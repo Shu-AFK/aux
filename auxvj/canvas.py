@@ -100,13 +100,18 @@ class Canvas:
             self.text(row + i, col, line, color, center=center)
 
     # -- resolve ---------------------------------------------------------
-    def resolve(self, ramp: np.ndarray, lut: np.ndarray, gamma: float = 1.0):
-        """Produce (glyph indices, fg colours) for the compositor."""
+    def resolve(self, ramp: np.ndarray, lut: np.ndarray, gamma: float = 1.0,
+                ramp_from: np.ndarray | None = None, keep: np.ndarray | None = None):
+        """Produce (glyph indices, fg colours) for the compositor.
+
+        While the ramp is changing, cells where `keep` is set still use
+        `ramp_from`, so one ramp dissolves into the other cell by cell."""
         i = np.clip(self.inten, 0.0, 1.0)
         if gamma != 1.0:
             i = i ** gamma
-        steps = len(ramp) - 1
-        gidx = ramp[np.clip((i * steps + 0.5).astype(np.int32), 0, steps)]
+        gidx = _lookup(ramp, i)
+        if ramp_from is not None and keep is not None:
+            gidx = np.where(keep, _lookup(ramp_from, i), gidx)
 
         coord = self.color if self._color_used else i
         fg = lut[np.clip(coord * 255.0, 0, 255).astype(np.uint8)]
@@ -122,3 +127,8 @@ class Canvas:
             gidx = np.where(m, self.ov_idx, gidx)
             fg = np.where(m[:, :, None], self.ov_fg, fg)
         return gidx, fg
+
+
+def _lookup(ramp: np.ndarray, i: np.ndarray) -> np.ndarray:
+    steps = len(ramp) - 1
+    return ramp[np.clip((i * steps + 0.5).astype(np.int32), 0, steps)]

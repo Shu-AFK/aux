@@ -23,6 +23,9 @@ class FXConfig:
     scanlines: float = 0.14   # darkening of alternate rows
     chroma: float = 0.6       # max RGB split in pixels, scaled by the beat
     vignette: float = 0.35
+    zoom: float = 0.01        # trails zoom outward by this much per frame
+    spin: float = 0.0         # ...and turn by this many degrees per frame
+    punch: float = 0.03       # zoom-in on each kick, as a fraction of the frame
 
 
 class PostFX:
@@ -59,9 +62,19 @@ class PostFX:
         h, w, _ = frame.shape
         out = frame
 
-        # Phosphor trails: the previous *processed* frame, dimmed.
+        # Kick punch: the whole picture jumps toward the viewer on the beat.
+        if cfg.punch > 0.0 and beat_pulse > 0.01:
+            out = fastops.zoom(out, 1.0 + cfg.punch * beat_pulse * beat_pulse)
+
+        # Phosphor trails: the previous *processed* frame, dimmed. Zooming it a
+        # little each frame turns the trails into video feedback, the classic
+        # tunnel that streams out of the middle; it surges on the kick.
         if cfg.trails > 0.0 and self._prev is not None and self._prev.shape == out.shape:
-            out = fastops.maximum(out, fastops.scale_u8(self._prev, cfg.trails))
+            prev = self._prev
+            if cfg.zoom > 0.0 or cfg.spin != 0.0:
+                surge = 0.5 + beat_pulse
+                prev = fastops.zoom(prev, 1.0 + cfg.zoom * surge, cfg.spin * surge)
+            out = fastops.maximum(out, fastops.scale_u8(prev, cfg.trails))
 
         # Tap the feedback here, *before* bloom. Feeding a bloomed frame back
         # into the trails makes the loop gain exceed 1 and the screen saturates

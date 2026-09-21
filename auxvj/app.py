@@ -27,10 +27,17 @@ from .postfx import FXConfig, PostFX
 from .recorder import Recorder
 from . import fastops
 from .scenes import SCENE_CLASSES, SCENES_BY_NAME, Context, TextScene, slug
+from .transitions import SECTION_DEFAULTS, STYLE_NAMES, STYLES, Progress, Transitioner
 
 RAMP_NAMES = list(RAMPS.keys())
-FADE_TIME = 0.55
 HUD_MODES = ("off", "min", "full")
+#: `auto` picks the transition from the section of the track.
+TRANS_CHOICES = ["auto"] + STYLE_NAMES
+#: How long a palette or ramp change takes when you make it by hand. A section
+#: change takes one bar instead.
+LOOK_BLEND = 0.3
+#: What `z` / `Z` switch back on to when the preset had them off.
+FX_DEFAULTS = {"zoom": FXConfig.zoom, "punch": FXConfig.punch}
 
 
 class App:
@@ -64,12 +71,28 @@ class App:
         self.mix = 0.0
         self._mix_from = 0.0
         self._mix_to = 0.0
-        self._mix_t = 0.0
-        self._mix_dur = 0.0
+        self._mix_prog: Progress | None = None
+        #: Deck the current transition is heading for. Fixed when the fader
+        #: leaves an end, so pulling it back runs the transition in reverse.
+        self._mix_toward = 1
         self.recorder: Recorder | None = None
         self.preset_path = args.save_config or "live.toml"
-        self.fade_t = 0.0
+        # Scene transitions.
+        self.trans_style = "auto"
+        self.trans_drop = "flash"
+        self.trans_prog: Progress | None = None
         self.prev_scene = None
+        # Palette and ramp changes blend in rather than snapping.
+        self._lut_key = None
+        self._lut_cur: np.ndarray | None = None
+        self._lut_from: np.ndarray | None = None
+        self._ramp_shown = self.ramp_i
+        self._ramp_from: int | None = None
+        self._look_t = 0.0
+        self._look_dur = LOOK_BLEND
+        self._next_look_dur: float | None = None
+        self._look_k = 1.0
+        self._fx_saved: dict[str, float] = {}
         self.status_msg = ""
         self.status_until = 0.0
 
@@ -121,6 +144,12 @@ class App:
         # HUD and menu are composited separately when two decks are mixed,
         # otherwise they would fade in and out with the crossfader.
         self.canvas_ui = Canvas(self.atlas, self.rows, self.cols)
+        if not hasattr(self, "trans"):
+            self.trans = Transitioner(self.atlas, self.rows, self.cols, np.random.default_rng())
+        else:
+            self.trans.resize(self.rows, self.cols)
+        self._ramp_noise = np.random.default_rng().random((self.rows, self.cols),
+                                                          dtype=np.float32)
         buf_w, buf_h = self.cols * cw, self.rows * ch
         self.render_surf = self.pygame.Surface((buf_w, buf_h))
         self.buf_size = (buf_w, buf_h)
@@ -209,6 +238,11 @@ class App:
 
     @property
     def lut(self) -> np.ndarray:
+        """The LUT on screen this frame, part-way through a blend if one is
+        running."""
+        return self._lut_cur if self._lut_cur is not None else self._target_lut()
+
+    def _target_lut(self) -> np.ndarray:
         base = palette.get(palette.PALETTE_NAMES[self.palette_i])
         if self.hue:
             base = palette.hue_shift(base, self.hue)
@@ -235,9 +269,9 @@ class App:
             self.deck[0] = self.scene_i
             self.deck[1] = (self.scene_i + 1) % len(self.scenes)
             self.mix = 0.0
-            self._mix_dur = 0.0
+            self._mix_prog = None
             self.prev_scene = None
-            self.fade_t = 0.0
+            self.trans_prog = None
         else:
             self.scene_i = self.deck[self.active_deck]
         self.notify(f"mixer {'on' if self.mixer_on else 'off'}")
@@ -252,30 +286,53 @@ class App:
         self.deck[deck] = i
         self.notify(f"deck {'AB'[deck]}: {self.scenes[i].name}")
 
+    def _mix_begin(self, toward: int, style: str) -> None:
+        """Set up the transition the crossfader drives, but only when the fader
+        is at an end. Mid-way, the one already running carries on."""
+        if 0.001 < self.mix < 0.999:
+            return
+        self._mix_toward = toward
+        self.trans.begin(style)
+
     def nudge_mix(self, delta: float) -> None:
-        self._mix_dur = 0.0                     # a manual move cancels any fade
+        self._mix_prog = None                   # a manual move cancels any fade
+        f = self.analyzer.get()
+        self._mix_begin(1 if delta > 0 else 0, self._style_for(f.section))
         self.mix = float(np.clip(self.mix + delta, 0.0, 1.0))
 
-    def start_crossfade(self, to_deck: int, duration: float | None = None) -> None:
-        """Ride the crossfader over to a deck, over one bar by default."""
+    def start_crossfade(self, to_deck: int, style: str | None = None) -> None:
+        """Ride the crossfader over to a deck, taking as long as the transition
+        style does (one bar for most)."""
         f = self.analyzer.get()
-        if duration is None:
-            duration = (4 * 60.0 / f.bpm) if f.bpm > 0 else 2.0
+        style = style or self._style_for(f.section)
+        self._mix_begin(to_deck, style)
         self._mix_from = self.mix
         self._mix_to = float(to_deck)
-        self._mix_t = 0.0
-        self._mix_dur = max(0.05, duration)
+        self._mix_prog = Progress(self.trans.style, f)
 
-    def _advance_mix(self, dt: float) -> None:
-        if self._mix_dur <= 0.0:
+    def _advance_mix(self, dt: float, f: Features) -> None:
+        if self._mix_prog is None:
             return
-        self._mix_t += dt
-        k = min(1.0, self._mix_t / self._mix_dur)
-        k = k * k * (3.0 - 2.0 * k)             # smoothstep
+        k = self._mix_prog.advance(dt, f)
         self.mix = self._mix_from + (self._mix_to - self._mix_from) * k
-        if self._mix_t >= self._mix_dur:
+        if self._mix_prog.done:
             self.mix = self._mix_to
-            self._mix_dur = 0.0
+            self._mix_prog = None
+
+    def _style_for(self, section: str, drop: bool = False) -> str:
+        """Which transition to use now. A drop has its own; otherwise a fixed
+        choice wins, then the section's own, then the built-in default."""
+        if drop:
+            return self.trans_drop
+        if self.trans_style != "auto":
+            return self.trans_style
+        s = (self.section_cfg.get(section) or {}).get("transition")
+        return s if s in STYLES else SECTION_DEFAULTS.get(section, "dissolve")
+
+    def cycle_transition(self, delta: int) -> None:
+        i = TRANS_CHOICES.index(self.trans_style) if self.trans_style in TRANS_CHOICES else 0
+        self.trans_style = TRANS_CHOICES[(i + delta) % len(TRANS_CHOICES)]
+        self.notify(f"transition: {self.trans_style}")
 
     def rec_status(self) -> str:
         r = self.recorder
@@ -314,7 +371,8 @@ class App:
         self.status_msg = msg
         self.status_until = time.monotonic() + 1.6
 
-    def set_scene(self, i: int, fade: bool = True, announce: bool = True) -> None:
+    def set_scene(self, i: int, fade: bool = True, announce: bool = True,
+                  style: str | None = None) -> None:
         i %= len(self.scenes)
         if self.mixer_on:
             # With the mixer up, "the scene" means whichever deck is audible.
@@ -325,9 +383,15 @@ class App:
             return
         if i == self.scene_i:
             return
-        if fade:
+        f = self.analyzer.get()
+        style = style or self._style_for(f.section)
+        if fade and style != "cut":
             self.prev_scene = self.scene
-            self.fade_t = FADE_TIME
+            self.trans.begin(style)
+            self.trans_prog = Progress(style, f)
+        else:
+            self.prev_scene = None
+            self.trans_prog = None
         self.scene_i = i
         self._last_switch = time.monotonic()
         if announce:
@@ -337,7 +401,7 @@ class App:
         self.set_scene(self.scene_i + delta)
 
     def _auto_switch(self, f: Features) -> None:
-        if not self.auto or self.fade_t > 0:
+        if not self.auto or self.trans_prog is not None or self._mix_prog is not None:
             return
         now = time.monotonic()
         if f.bpm_confidence > 0.25 and f.bpm > 0:
@@ -355,7 +419,8 @@ class App:
             return False
         return True
 
-    def _pick_next(self, pool: list[int] | None = None, announce: bool = False) -> None:
+    def _pick_next(self, pool: list[int] | None = None, announce: bool = False,
+                   style: str | None = None) -> None:
         """Move on, skipping camera scenes when there's no camera. `pool`
         restricts the choice to the scenes this section prefers."""
         if self.mixer_on:
@@ -368,18 +433,19 @@ class App:
                            if self._usable(self.scenes[i]) and i != self.deck[self.active_deck]]
             if options:
                 self.deck[target] = int(self.ctx.rng.choice(options))
-                self.start_crossfade(target)
+                self.start_crossfade(target, style)
                 self._last_switch = time.monotonic()
             return
         if pool:
             choices = [i for i in pool if i != self.scene_i and self._usable(self.scenes[i])]
             if choices:
-                self.set_scene(int(self.ctx.rng.choice(choices)), announce=announce)
+                self.set_scene(int(self.ctx.rng.choice(choices)), announce=announce,
+                               style=style)
                 return
         for step in range(1, len(self.scenes) + 1):
             i = (self.scene_i + step) % len(self.scenes)
             if self._usable(self.scenes[i]):
-                self.set_scene(i, announce=announce)
+                self.set_scene(i, announce=announce, style=style)
                 return
 
     def _section_pool(self, section: str) -> list[int]:
@@ -396,6 +462,8 @@ class App:
         self._last_section = f.section
         look = self.section_cfg.get(f.section) or {}
         if changed:
+            # The music moved on, so the look follows over one bar.
+            self._next_look_dur = (4 * 60.0 / f.bpm) if f.bpm > 0 else 1.5
             pal = look.get("palette")
             if pal in palette.PALETTE_NAMES:
                 self.palette_i = palette.PALETTE_NAMES.index(pal)
@@ -407,16 +475,56 @@ class App:
                 self.brightness = float(np.clip(float(bri), 0.2, 3.0))
         # A drop is the one moment worth cutting on, regardless of the phrase clock.
         if f.drop_event and self.auto:
-            self._pick_next(self._section_pool(f.section))
+            self._pick_next(self._section_pool(f.section),
+                            style=self._style_for(f.section, drop=True))
             self._last_switch = time.monotonic()
 
+    def _update_look(self, dt: float) -> None:
+        """Blend palette and ramp changes in, whoever made them: a key, the
+        menu, a preset or a section change."""
+        target = self._target_lut()
+        key = (self.palette_i, self.hue)
+        if self._lut_cur is None:
+            self._lut_key, self._lut_cur = key, target
+            return
+        changed = key != self._lut_key or self.ramp_i != self._ramp_shown
+        if changed:
+            if key != self._lut_key:
+                self._lut_from = self._lut_cur.copy()
+                self._lut_key = key
+            if self.ramp_i != self._ramp_shown:
+                self._ramp_from = self._ramp_shown
+                self._ramp_shown = self.ramp_i
+            self._look_t = 0.0
+            self._look_dur = self._next_look_dur or LOOK_BLEND
+        self._next_look_dur = None
+
+        if self._lut_from is None and self._ramp_from is None:
+            self._lut_cur = target
+            return
+        self._look_t += dt
+        k = min(1.0, self._look_t / self._look_dur)
+        self._look_k = k * k * (3.0 - 2.0 * k)
+        if self._lut_from is not None:
+            self._lut_cur = fastops.blend(self._lut_from, target, self._look_k)
+        else:
+            self._lut_cur = target
+        if k >= 1.0:
+            self._lut_from = None
+            self._ramp_from = None
+
     # -- rendering -------------------------------------------------------
-    def _render_scene(self, scene, canvas: Canvas, dt: float, f: Features) -> np.ndarray:
+    def _render_scene(self, scene, canvas: Canvas, dt: float, f: Features):
+        """Run a scene and resolve it to a (glyph idx, fg) grid."""
         canvas.clear()
         canvas.active_lut = self.lut
         scene.update(dt, f, canvas)
-        idx, fg = canvas.resolve(self.ramp, self.lut, gamma=self.gamma)
-        return self.atlas.compose(idx, fg)
+        ramp_from = keep = None
+        if self._ramp_from is not None:
+            ramp_from = self.atlas.ramp(RAMP_NAMES[self._ramp_from])
+            keep = self._ramp_noise >= self._look_k
+        return canvas.resolve(self.ramp, self.lut, gamma=self.gamma,
+                              ramp_from=ramp_from, keep=keep)
 
     def _draw_ui_layer(self, frame: np.ndarray, f: Features) -> np.ndarray:
         """Composite HUD and menu over an already-blended frame."""
@@ -437,12 +545,29 @@ class App:
         return np.maximum(frame, self.atlas.compose(idx, fg))
 
     def _render_mixed(self, dt: float, f: Features) -> np.ndarray:
-        self._advance_mix(dt)
-        a = self._render_scene(self.scenes[self.deck[0]], self.canvas, dt, f)
+        self._advance_mix(dt, f)
+        a, b = (self.scenes[d] for d in self.deck)
         if self.mix <= 0.001:
-            return a
-        b = self._render_scene(self.scenes[self.deck[1]], self.canvas_b, dt, f)
-        return fastops.blend(a, b, self.mix)
+            return self.atlas.compose(*self._render_scene(a, self.canvas, dt, f))
+        if self.mix >= 0.999:
+            return self.atlas.compose(*self._render_scene(b, self.canvas_b, dt, f))
+        ga = self._render_scene(a, self.canvas, dt, f)
+        gb = self._render_scene(b, self.canvas_b, dt, f)
+        if self._mix_toward == 1:
+            return self.trans.render(self.mix, ga, gb, self.lut, f)
+        return self.trans.render(1.0 - self.mix, gb, ga, self.lut, f)
+
+    def _render_single(self, dt: float, f: Features) -> np.ndarray:
+        new = self._render_scene(self.scene, self.canvas, dt, f)
+        if self.trans_prog is None or self.prev_scene is None:
+            return self.atlas.compose(*new)
+        t = self.trans_prog.advance(dt, f)
+        old = self._render_scene(self.prev_scene, self.canvas_b, dt, f)
+        frame = self.trans.render(t, old, new, self.lut, f)
+        if self.trans_prog.done:
+            self.trans_prog = None
+            self.prev_scene = None
+        return frame
 
     def _hud_lines(self, f: Features) -> list[str]:
         fps = (len(self._fps_hist) / sum(self._fps_hist)) if self._fps_hist else 0.0
@@ -463,7 +588,9 @@ class App:
             f"scene:{self.scene.name}{('/' + mode) if mode else ''}  "
             f"pal:{palette.PALETTE_NAMES[self.palette_i]}  "
             f"ramp:{RAMP_NAMES[self.ramp_i]}  bri:{self.brightness:.1f}  "
-            f"auto:{'on' if self.auto else 'off'}",
+            f"auto:{'on' if self.auto else 'off'}  "
+            f"trans:{self.trans_style}"
+            + (f"({self._style_for(sec)})" if self.trans_style == "auto" else ""),
             f"bpm:{bpm} ({conf:3d}%)  beat:{f.beat_count % 16:2d}/16  "
             f"rms:{f.rms:4.2f}  bass:{f.bass:4.2f}  high:{f.high:4.2f}",
             f"vibe:{sec:<7} tension:{'|' * int(f.tension * 12):<12} "
@@ -556,6 +683,18 @@ class App:
         elif key == K.K_t:
             self.fx.cfg.trails = 0.0 if self.fx.cfg.trails > 0 else 0.60
             self.notify(f"trails {'on' if self.fx.cfg.trails else 'off'}")
+        elif key == K.K_k:
+            self.cycle_transition(-1 if mods & K.KMOD_SHIFT else 1)
+        elif key == K.K_z:
+            # Toggle back to whatever the preset asked for, or a sane default.
+            name = "punch" if mods & K.KMOD_SHIFT else "zoom"
+            cur = getattr(self.fx.cfg, name)
+            if cur > 0:
+                self._fx_saved[name] = cur
+            setattr(self.fx.cfg, name,
+                    0.0 if cur > 0 else self._fx_saved.get(name, FX_DEFAULTS[name]))
+            self.notify(f"{'kick punch' if name == 'punch' else 'feedback zoom'} "
+                        f"{'on' if getattr(self.fx.cfg, name) else 'off'}")
         elif key == K.K_c:
             self.toggle_camera()
         elif key == K.K_f:
@@ -594,13 +733,13 @@ class App:
             self.nudge_mix(0.12)
         elif key == K.K_BACKSLASH:
             if self.mixer_on:
-                self._mix_dur = 0.0
+                self._mix_prog = None
                 self.mix = 0.0 if self.mix >= 0.5 else 1.0
                 self.notify(f"cut to deck {'AB'[self.active_deck]}")
         elif key == K.K_SLASH:
             if self.mixer_on:
                 self.start_crossfade(1 - self.active_deck)
-                self.notify("crossfading")
+                self.notify(f"crossfading ({self.trans.style})")
         elif key == K.K_s:
             step = -0.1 if mods & K.KMOD_SHIFT else 0.1
             self.analyzer.sensitivity = float(np.clip(self.analyzer.sensitivity + step, 0.3, 3.0))
@@ -686,7 +825,15 @@ class App:
         self.scenes += self._build_text_scenes(cfg.text_scenes)
         self.scene_i = next((i for i, sc in enumerate(self.scenes) if sc.name == current), 0)
         self.prev_scene = None
-        self.fade_t = 0.0
+        self.trans_prog = None
+        self._mix_prog = None
+
+        style = cfg.get("transitions.style")
+        if style in TRANS_CHOICES:
+            self.trans_style = style
+        drop = cfg.get("transitions.drop")
+        if drop in STYLES:
+            self.trans_drop = drop
 
         by_name = {sc.name: i for i, sc in enumerate(self.scenes)}
         mx = cfg.get("mixer.enabled")
@@ -726,8 +873,11 @@ class App:
                     "enabled": bool(fx.enabled), "trails": round(fx.trails, 3),
                     "bloom": round(fx.bloom, 3), "scanlines": round(fx.scanlines, 3),
                     "chroma": round(fx.chroma, 3), "vignette": round(fx.vignette, 3),
+                    "zoom": round(fx.zoom, 4), "spin": round(fx.spin, 3),
+                    "punch": round(fx.punch, 3),
                 },
             },
+            "transitions": {"style": self.trans_style, "drop": self.trans_drop},
             "audio": {
                 "target": str(getattr(self.source, "target", "") or ""),
                 "sensitivity": round(float(self.analyzer.sensitivity), 3),
@@ -830,41 +980,14 @@ class App:
             f = self.analyzer.get()
             self._apply_section(f)
             self._auto_switch(f)
+            self._update_look(dt)
 
-            if self.menu.open:
-                self.fade_t = 0.0          # the menu draws on the resolved grid
-                self.prev_scene = None
-
-            if self.mixer_on:
-                frame = self._render_mixed(dt, f)
-                frame = self.fx.apply(frame, beat_pulse=f.beat_pulse, energy=f.energy)
-                frame = self._draw_ui_layer(frame, f)
-                if self.recorder is not None:
-                    self.recorder.offer(frame)
-                pygame.surfarray.blit_array(self.render_surf, frame.swapaxes(0, 1))
-                pygame.transform.scale(self.render_surf, (self.win_w, self.win_h), self.screen)
-                pygame.display.flip()
-                clock.tick(self.args.fps)
-                continue
-
-            frame = self._render_scene(self.scene, self.canvas, dt, f)
-            if self.fade_t > 0.0 and self.prev_scene is not None:
-                self.fade_t -= dt
-                a = max(0.0, self.fade_t / FADE_TIME)
-                old = self._render_scene(self.prev_scene, self.canvas_b, dt, f)
-                frame = (frame.astype(np.float32) * (1 - a)
-                         + old.astype(np.float32) * a).astype(np.uint8)
-                if self.fade_t <= 0.0:
-                    self.prev_scene = None
-            else:
-                # HUD only outside a transition, so it never ghosts.
-                self.canvas.clear_overlay()
-                self.draw_hud(self.canvas, f)
-                self.menu.draw(self.canvas)
-                idx, fg = self.canvas.resolve(self.ramp, self.lut, gamma=self.gamma)
-                frame = self.atlas.compose(idx, fg)
-
+            frame = (self._render_mixed(dt, f) if self.mixer_on
+                     else self._render_single(dt, f))
             frame = self.fx.apply(frame, beat_pulse=f.beat_pulse, energy=f.energy)
+            # HUD and menu go on after the post-FX, so they never ghost, glow
+            # or jump with the kick.
+            frame = self._draw_ui_layer(frame, f)
             if self.recorder is not None:
                 self.recorder.offer(frame)
 
@@ -970,13 +1093,14 @@ live controls:
   u / U          hue shift / reset       s / S           audio sensitivity
   c              camera on/off           v / V           next / prev video clip
   x / t          post-fx / trails        - / =           grid resolution
+  k / K          transition style        z / Z           feedback zoom / kick punch
   h              HUD: min, full, off     f               fullscreen
   tab            preset / look menu      w               quick-save preset
   r              record on/off           q, esc          quit
 
 scene mixer (two decks and a crossfader):
   0              mixer on/off            ; / '           crossfader toward A / B
-  \              hard cut to other deck  /               crossfade over one bar
+  \              hard cut to other deck  /               transition to other deck
   shift+1-9      cue a scene on the idle deck
 """
 

@@ -54,6 +54,7 @@ class Menu:
             ("mixer", "scene mixer", "on" if a.mixer_on else "off"),
             ("deckb", "deck B", a.scenes[a.deck[1]].name if a.mixer_on else "-"),
             ("mix", "crossfader", a.mix_bar() if a.mixer_on else "-"),
+            ("transition", "transition", a.trans_style),
             ("record", "recording", a.rec_status()),
             ("save", "overwrite", cur),
             ("palette", "palette", palette.PALETTE_NAMES[a.palette_i]),
@@ -175,6 +176,8 @@ class Menu:
         elif key == "mix":
             if a.mixer_on:
                 a.nudge_mix(0.1 * d)
+        elif key == "transition":
+            a.cycle_transition(d)
 
     def _activate(self) -> None:
         a = self.app

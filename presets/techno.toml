@@ -26,6 +26,15 @@ bloom = 0.35
 scanlines = 0.20
 chroma = 0.9
 vignette = 0.45
+zoom = 0.0           # no feedback tunnel: keep it hard-edged
+spin = 0.0
+punch = 0.05         # but hit hard on the kick
+
+[transitions]
+# How one scene hands over to the next: dissolve, wipe, iris, glitch,
+# flash, fade or cut. "auto" takes each section's own `transition`.
+style = "auto"
+drop = "flash"       # the moment a drop lands
 
 [audio]
 target = ""
@@ -48,19 +57,23 @@ messages = ["{bpm} BPM", "{section}"]
 
 # Each part of the track gets its own look.
 [sections.break]
+transition = "dissolve"
 palette = "void"
 ramp = "minimal"
 scenes = ["contours", "hexdump", "ridges"]
 
 [sections.build]
+transition = "glitch"
 palette = "rust"
 scenes = ["rings", "glitch", "tunnel"]
 
 [sections.drop]
+transition = "cut"
 palette = "blood"
 brightness = 1.35
 scenes = ["strobe", "grid", "glitch", "matrix"]
 
 [sections.groove]
+transition = "glitch"
 palette = "concrete"
 scenes = ["grid", "hexdump", "matrix", "spectrum", "tunnel"]

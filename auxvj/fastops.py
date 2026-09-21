@@ -85,3 +85,27 @@ def blur_down_up(a: np.ndarray, factor: int, sigma: float) -> np.ndarray:
                  + np.roll(small, 1, 1) + np.roll(small, -1, 1)) * 0.2
     up = np.repeat(np.repeat(small, factor, 0), factor, 1)[:h, :w]
     return np.clip(up, 0, 255).astype(np.uint8)
+
+
+def lift(a: np.ndarray, k: float) -> np.ndarray:
+    """Push toward white: a*(1-k) + 255*k."""
+    if k <= 0.001:
+        return a
+    if HAVE_CV2:
+        return cv2.convertScaleAbs(a, alpha=1.0 - k, beta=255.0 * k)
+    return (a.astype(np.float32) * (1.0 - k) + 255.0 * k).astype(np.uint8)
+
+
+def zoom(a: np.ndarray, scale: float, angle: float = 0.0) -> np.ndarray:
+    """Scale (and rotate, in degrees) about the centre, keeping the size.
+    Without OpenCV the rotation is dropped and the zoom is nearest-neighbour."""
+    if abs(scale - 1.0) < 1e-4 and abs(angle) < 1e-3:
+        return a
+    h, w = a.shape[:2]
+    if HAVE_CV2:
+        m = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle, scale)
+        return cv2.warpAffine(a, m, (w, h), flags=cv2.INTER_LINEAR,
+                              borderMode=cv2.BORDER_CONSTANT)
+    ys = ((np.arange(h) - h / 2.0) / scale + h / 2.0).astype(np.int32)
+    xs = ((np.arange(w) - w / 2.0) / scale + w / 2.0).astype(np.int32)
+    return a[np.clip(ys, 0, h - 1)][:, np.clip(xs, 0, w - 1)]

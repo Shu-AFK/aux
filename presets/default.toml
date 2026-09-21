@@ -23,6 +23,15 @@ bloom = 0.55
 scanlines = 0.14
 chroma = 0.6
 vignette = 0.35
+zoom = 0.01          # trails stream outward: video feedback
+spin = 0.0           # ...and turn, in degrees per frame
+punch = 0.03         # zoom-in on each kick
+
+[transitions]
+# How one scene hands over to the next: dissolve, wipe, iris, glitch,
+# flash, fade or cut. "auto" takes each section's own `transition`.
+style = "auto"
+drop = "flash"       # the moment a drop lands
 
 [audio]
 target = ""          # empty = the monitor of your default sink
@@ -54,18 +63,22 @@ messages = ["AUX", "{bpm} BPM", "{section}"]
 # Each part of the track can take its own look. Anything omitted is left alone.
 # A drop always cuts to a new scene from its own list, on the beat it lands.
 [sections.break]
+transition = "dissolve"
 palette = "ice"
 scenes = ["plasma", "waveform", "life"]
 
 [sections.build]
+transition = "glitch"
 palette = "fire"
 scenes = ["rings", "kaleido", "ridges", "contours"]
 
 [sections.drop]
+transition = "iris"
 palette = "infrared"
 brightness = 1.2
 scenes = ["tunnel", "starfield", "strobe", "glitch", "grid"]
 
 [sections.groove]
+transition = "wipe"
 palette = "synthwave"
 scenes = ["tunnel", "spectrum", "ridges", "camera", "matrix", "grid"]
