@@ -74,7 +74,7 @@ class Recorder:
         if self.active:
             return True
         if shutil.which("ffmpeg") is None:
-            self.error = "ffmpeg not found"
+            self.error = "ffmpeg not found" + (" (winget install ffmpeg)" if self.win else "")
             return False
         try:
             os.makedirs(self.out_dir, exist_ok=True)
