@@ -7,6 +7,12 @@ front of a room are not acceptable.
 
 The audio track is pulled by ffmpeg straight from the same monitor source the
 visualiser listens to, so nothing has to be piped or synchronised by hand.
+
+Windows is different: ffmpeg cannot open a WASAPI loopback, and there are no
+POSIX signals to make it finalise a live capture. There the video is encoded
+alone, the audio is taken from aux's own capture at the endpoint's native rate
+and written to a WAV alongside, and the two are muxed in the background once
+recording stops (see WindowsMux).
 """
 
 from __future__ import annotations
@@ -16,8 +22,10 @@ import queue
 import signal
 import shutil
 import subprocess
+import sys
 import threading
 import time
+import wave
 from datetime import datetime
 
 import numpy as np
@@ -29,7 +37,13 @@ QUEUE_DEPTH = 8
 class Recorder:
     def __init__(self, width: int, height: int, fps: int = 30,
                  audio_target: str | None = None, out_dir: str | None = None,
-                 scale: str | None = None, crf: int = 20, preset: str = "veryfast"):
+                 scale: str | None = None, crf: int = 20, preset: str = "veryfast",
+                 audio_source=None):
+        self.win = sys.platform == "win32"
+        if self.win:
+            audio_target = None                # no PulseAudio; see WindowsMux
+        self.audio_source = audio_source if self.win else None
+        self.mux: WindowsMux | None = None
         self.width = width
         self.height = height
         self.fps = max(5, int(fps))
@@ -70,6 +84,10 @@ class Recorder:
 
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         self.path = os.path.join(self.out_dir, f"aux-{stamp}.mp4")
+        video_path = self.path
+        if self.win:
+            self.mux = WindowsMux(self.path, self.audio_source)
+            video_path = self.mux.video_path
 
         cmd = [
             "ffmpeg", "-y", "-loglevel", "error",
@@ -87,7 +105,7 @@ class Recorder:
             # audio device happened to deliver, which loses most of the video.
             # SIGINT at stop time is what ends the capture cleanly.
             cmd += ["-c:a", "aac", "-b:a", "192k"]
-        cmd += ["-movflags", "+faststart", self.path]
+        cmd += ["-movflags", "+faststart", video_path]
 
         try:
             self._proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
@@ -96,6 +114,8 @@ class Recorder:
         except Exception as exc:
             self.error = f"failed to start ffmpeg: {exc}"
             return False
+        if self.mux is not None:
+            self.mux.start_audio()
 
         self._q = queue.Queue(maxsize=QUEUE_DEPTH)
         self.active = True
@@ -166,7 +186,21 @@ class Recorder:
             pass
         if self._thread:
             self._thread.join(timeout=5.0)
-        if self._proc:
+        if self._proc and self.win:
+            # The video-only encoder ends by itself once its input pipe is
+            # closed (the pump did that); there is no SIGINT to send anyway.
+            self.mux.stop_audio()
+            try:
+                self._proc.wait(timeout=30.0)
+            except Exception:
+                self._proc.kill()
+                self._proc.wait(timeout=5.0)
+            if self._proc.returncode != 0:
+                self.error = self._stderr_tail() or f"ffmpeg exited {self._proc.returncode}"
+                self.mux.cleanup_audio()
+            else:
+                self.mux.finish(self.frames, self.fps)
+        elif self._proc:
             # Closing the video pipe is not enough to stop ffmpeg while a live
             # audio device is still open. SIGINT is what makes it finalise the
             # container; killing it instead leaves an MP4 with no moov atom,
@@ -193,3 +227,147 @@ class Recorder:
         self._proc = None
         self._q = None
         return path
+
+    def _stderr_tail(self) -> str:
+        try:
+            err = self._proc.stderr.read() if self._proc and self._proc.stderr else b""
+        except Exception:
+            return ""
+        lines = err.decode("utf-8", "replace").strip().splitlines()
+        return lines[-1] if lines else ""
+
+    @property
+    def finishing(self) -> bool:
+        """True while a Windows recording is still being muxed after stop()."""
+        return self.mux is not None and self.mux.busy
+
+
+class WindowsMux:
+    """Windows: the audio half of a recording, and the final mux.
+
+    The audio comes from the capture source's native-rate tap (no linear
+    resampling), as 16-bit PCM with TPDF dither -- CD quality, and a 4 GB WAV
+    still holds over six hours. Silence while nothing renders arrives as
+    zeros, so the WAV runs in real time from start to stop.
+
+    The video can run short of real time: frames are dropped when the encoder
+    lags, and a render loop slower than --rec-fps hands over fewer frames than
+    the nominal rate assumes. Muxing therefore rescales the video timestamps
+    (-itsscale, no re-encode) so its length matches the audio's, which keeps
+    the picture on the beat over a whole set. Muxing runs on a thread so the
+    visuals never stall while the AAC is encoded.
+    """
+
+    def __init__(self, final_path: str, source):
+        base = final_path[: -len(".mp4")]
+        self.path = final_path
+        self.video_path = base + ".video.mp4"
+        self.wav_path = base + ".wav"
+        self.source = source if hasattr(source, "add_tap") else None
+        self.error: str | None = None
+        self.warning: str | None = None
+        self.busy = False
+        self._wav: wave.Wave_write | None = None
+        self._rate = 0
+        self._frames = 0
+        self._q: queue.SimpleQueue = queue.SimpleQueue()
+        self._writer: threading.Thread | None = None
+        self._thread: threading.Thread | None = None
+        self._rng = np.random.default_rng()
+
+    # -- audio capture ---------------------------------------------------
+    def start_audio(self) -> None:
+        if self.source is None or not getattr(self.source, "native_rate", 0):
+            self.warning = "no WASAPI capture to record from: video only"
+            return
+        self._rate = int(self.source.native_rate)
+        self._wav = wave.open(self.wav_path, "wb")
+        self._wav.setnchannels(2)
+        self._wav.setsampwidth(2)
+        self._wav.setframerate(self._rate)
+        self._writer = threading.Thread(target=self._write_loop, daemon=True)
+        self._writer.start()
+        self.source.add_tap(self._on_audio)
+
+    def _on_audio(self, frames: np.ndarray, rate: int) -> None:
+        if rate != self._rate:
+            # The device came back at another rate. Keep the timeline with
+            # silence rather than resample it badly; the HUD/console already
+            # report the reconnect.
+            frames = np.zeros((int(round(len(frames) * self._rate / rate)), 2), np.float32)
+            if self.warning is None:
+                self.warning = (f"device rate changed to {rate} Hz mid-recording; "
+                                f"recorded silence from there")
+        self._q.put(frames)
+
+    def _write_loop(self) -> None:
+        while True:
+            frames = self._q.get()
+            if frames is None:
+                break
+            # TPDF dither: the sum of two uniform noises, one LSB peak to peak,
+            # so quiet fades decay smoothly instead of into quantisation grit.
+            noise = (self._rng.random(frames.shape, np.float32)
+                     - self._rng.random(frames.shape, np.float32))
+            pcm = np.clip(frames * 32767.0 + noise, -32768, 32767)
+            self._wav.writeframes(np.round(pcm).astype("<i2").tobytes())
+            self._frames += len(frames)
+
+    def stop_audio(self) -> None:
+        if self.source is not None:
+            self.source.remove_tap(self._on_audio)
+        if self._writer is not None:
+            self._q.put(None)
+            self._writer.join(timeout=10.0)
+        if self._wav is not None:
+            self._wav.close()
+
+    def cleanup_audio(self) -> None:
+        if self._wav is not None and os.path.exists(self.wav_path):
+            try:
+                os.remove(self.wav_path)
+            except OSError:
+                pass
+
+    # -- muxing ----------------------------------------------------------
+    def finish(self, video_frames: int, fps: int) -> None:
+        self.busy = True
+        self._thread = threading.Thread(target=self._mux, args=(video_frames, fps),
+                                        daemon=True)
+        self._thread.start()
+
+    def wait(self, timeout: float | None = None) -> None:
+        if self._thread is not None:
+            self._thread.join(timeout)
+
+    def _mux(self, video_frames: int, fps: int) -> None:
+        try:
+            if self._wav is None or self._frames == 0:
+                os.replace(self.video_path, self.path)
+                return
+            audio_s = self._frames / self._rate
+            video_s = video_frames / fps if video_frames else 0.0
+            scale = audio_s / video_s if video_s > 0 else 1.0
+            cmd = ["ffmpeg", "-y", "-loglevel", "error",
+                   "-itsscale", f"{scale:.6f}", "-i", self.video_path,
+                   "-i", self.wav_path,
+                   "-map", "0:v:0", "-map", "1:a:0",
+                   "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                   "-movflags", "+faststart", self.path]
+            proc = subprocess.run(cmd, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.PIPE, timeout=3600)
+            if proc.returncode != 0:
+                tail = proc.stderr.decode("utf-8", "replace").strip().splitlines()
+                self.error = (f"mux failed ({tail[-1] if tail else proc.returncode}); "
+                              f"kept {os.path.basename(self.video_path)} and "
+                              f"{os.path.basename(self.wav_path)}")
+                return
+            for p in (self.video_path, self.wav_path):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        except Exception as exc:
+            self.error = f"mux failed: {exc}"
+        finally:
+            self.busy = False

@@ -453,10 +453,44 @@ class WasapiLoopbackSource(AudioSource):
         self._index: int | None = None
         self._checked = False
         self._problem: str | None = None
+        self._taps: list = []
+        self._tap_rest = 0.0
 
     @property
     def label(self) -> str:
         return short_endpoint_name(self.endpoint) if self.endpoint else "?"
+
+    # -- native-rate taps ---------------------------------------------------
+    def add_tap(self, fn) -> None:
+        """Also deliver the selected channels at the endpoint's own rate.
+
+        `fn(frames, rate)` gets float32 (n, 2) blocks on the capture thread,
+        *before* the 48 kHz conversion: linear interpolation is fine for
+        analysis but not for audio anyone will listen to, so the recorder
+        takes the untouched stream. Gaps (nothing rendering, reconnecting)
+        arrive as zeros, so a listener's timeline never shrinks. `fn` must
+        return quickly.
+        """
+        self._taps = self._taps + [fn]
+
+    def remove_tap(self, fn) -> None:
+        self._taps = [t for t in self._taps if t is not fn]
+
+    def _tap(self, frames: np.ndarray) -> None:
+        for fn in self._taps:
+            try:
+                fn(frames, self.native_rate)
+            except Exception:
+                pass
+
+    def _tap_silence(self, seconds: float) -> None:
+        if not self._taps or self.native_rate <= 0:
+            return
+        exact = seconds * self.native_rate + self._tap_rest
+        n = int(exact)
+        self._tap_rest = exact - n
+        if n:
+            self._tap(np.zeros((n, CHANNELS), np.float32))
 
     def verify(self) -> str | None:
         """Resolve the endpoint and channels. Returns a problem, or None."""
@@ -605,6 +639,7 @@ class WasapiLoopbackSource(AudioSource):
                 if now - last_fill >= 0.1:
                     self.ring.write(np.zeros((int((now - last_fill) * self.samplerate),
                                               CHANNELS), np.float32))
+                    self._tap_silence(now - last_fill)
                     last_fill = now
                 if now - last_data >= RETRY_SECONDS:
                     # Nothing rendered for a while: the DJ software was probably
@@ -618,6 +653,8 @@ class WasapiLoopbackSource(AudioSource):
             if n == 0:
                 continue
             frames = arr[: n * nch].reshape(n, nch)[:, pick]
+            if self._taps:
+                self._tap(np.ascontiguousarray(frames))
             self.ring.write(resampler.process(frames))
             last_data = last_fill = time.monotonic()
             self.state = "live"
@@ -641,11 +678,16 @@ class WasapiLoopbackSource(AudioSource):
         """Keep time moving for `seconds` (or until stopped) so the visuals
         decay to rest while there is no device to read."""
         import time
-        block = np.zeros((1024, CHANNELS), np.float32)
-        end = time.monotonic() + seconds
-        while self._running and time.monotonic() < end:
-            self.ring.write(block)
-            time.sleep(1024 / self.samplerate)
+        # Paced by the clock, not by counting sleeps: sleep() overshoots, and
+        # a recording's audio would fall behind real time on every outage.
+        start = last = time.monotonic()
+        while self._running and last - start < seconds:
+            time.sleep(0.02)
+            now = time.monotonic()
+            self.ring.write(np.zeros((int((now - last) * self.samplerate), CHANNELS),
+                                     np.float32))
+            self._tap_silence(now - last)
+            last = now
 
 
 def make_source(kind: str = "auto", target: str | None = None, device=None,

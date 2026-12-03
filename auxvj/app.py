@@ -99,6 +99,7 @@ class App:
         self._windowed_pos: tuple[int, int] | None = None
         self._borderless_on: dict | None = None    # display the window covers
         self._audio_error_shown = False
+        self._finishing: list[Recorder] = []      # Windows: still muxing
 
     # -- setup -----------------------------------------------------------
     def init_pygame(self) -> None:
@@ -407,7 +408,13 @@ class App:
     def toggle_recording(self) -> None:
         if self.recorder is not None and self.recorder.active:
             path = self.recorder.stop()
-            if self.recorder.error:
+            if self.recorder.finishing:
+                # Windows: video and audio are being muxed on a thread.
+                self._finishing.append(self.recorder)
+                self.notify("saving recording...")
+                print(f"[aux] finishing {os.path.basename(path or '')} in the background"
+                      f"  ({self.recorder.frames} frames, {self.recorder.dropped} dropped)")
+            elif self.recorder.error:
                 self.notify(f"rec error: {self.recorder.error}"[:60])
                 print(f"[aux] recording failed: {self.recorder.error}", file=sys.stderr)
             else:
@@ -421,14 +428,33 @@ class App:
             w, h, fps=self.args.rec_fps,
             audio_target=getattr(self.source, "target", None),
             out_dir=self.args.rec_dir, scale=self.args.rec_scale,
+            audio_source=self.source,
         )
         if self.recorder.start():
             self.notify("recording")
             print(f"[aux] recording to {self.recorder.path}")
+            if self.recorder.mux is not None and self.recorder.mux.warning:
+                print(f"[aux] WARNING: {self.recorder.mux.warning}", file=sys.stderr)
         else:
             self.notify(f"rec failed: {self.recorder.error}"[:60])
             print(f"[aux] {self.recorder.error}", file=sys.stderr)
             self.recorder = None
+
+    def _check_finished_recordings(self) -> None:
+        for rec in [r for r in self._finishing if not r.finishing]:
+            self._finishing.remove(rec)
+            self._report_saved(rec)
+
+    def _report_saved(self, rec: Recorder) -> None:
+        mux = rec.mux
+        if mux is not None and mux.error:
+            self.notify(f"rec error: {mux.error}"[:60], seconds=6.0)
+            print(f"[aux] recording failed: {mux.error}", file=sys.stderr)
+            return
+        if mux is not None and mux.warning:
+            print(f"[aux] WARNING: {mux.warning}", file=sys.stderr)
+        self.notify(f"saved {os.path.basename(rec.path or '')}")
+        print(f"[aux] recording saved to {rec.path}")
 
     def notify(self, msg: str, seconds: float = 1.6) -> None:
         self.status_msg = msg
@@ -1052,6 +1078,8 @@ class App:
                     self.args.width, self.args.height = ev.w, ev.h
                     self._relayout()
 
+            self._check_finished_recordings()
+
             now = time.monotonic()
             dt = min(0.1, now - last)
             last = now
@@ -1102,7 +1130,14 @@ class App:
     def shutdown(self) -> None:
         if self.recorder is not None and self.recorder.active:
             path = self.recorder.stop()
-            print(f"[aux] recording saved to {path}")
+            if self.recorder.finishing:
+                self._finishing.append(self.recorder)
+            else:
+                print(f"[aux] recording saved to {path}")
+        for rec in self._finishing:
+            print(f"[aux] finishing {os.path.basename(rec.path or '')}...")
+            rec.mux.wait()
+            self._report_saved(rec)
         try:
             self.analyzer.stop()
             self.source.stop()
