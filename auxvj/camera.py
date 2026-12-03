@@ -7,6 +7,7 @@ to a generated field and the show goes on.
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 
@@ -104,9 +105,7 @@ class Camera:
 
     def _run(self) -> None:
         import cv2
-        cap = cv2.VideoCapture(self.index, cv2.CAP_V4L2)
-        if not cap.isOpened():
-            cap = cv2.VideoCapture(self.index)
+        cap = open_capture(self.index)
         if not cap.isOpened():
             self.error = f"could not open camera {self.index}"
             return
@@ -144,18 +143,49 @@ class Camera:
         return None if frame is None else frame_to_edges(frame, rows, cols, cell_aspect, mirror)
 
 
+def open_capture(index: int):
+    """Open a camera with the backend that works best on this platform.
+
+    Linux: V4L2. Windows: DirectShow, which opened a laptop webcam in ~0.3 s
+    (first frame ~1 s); Media Foundation is slower where it is available at
+    all, and is not built into the opencv-python-headless wheel, so it is
+    only a fallback. Elsewhere the default backend is the last resort; on
+    Windows it adds nothing (it picks DirectShow) except the FFmpeg backend's
+    page of errors for every index that has no camera.
+    """
+    import cv2
+    win = sys.platform == "win32"
+    apis = [cv2.CAP_DSHOW, cv2.CAP_MSMF] if win else [cv2.CAP_V4L2]
+    for api in apis:
+        cap = cv2.VideoCapture(index, api)
+        if cap.isOpened() or (win and api == apis[-1]):
+            return cap
+        cap.release()
+    return cv2.VideoCapture(index)
+
+
 def list_cameras(max_index: int = 8) -> list[int]:
     """Indices that actually deliver a frame (skips IR / metadata nodes)."""
     try:
         import cv2
     except Exception:
         return []
+    quiet = sys.platform == "win32" and hasattr(cv2, "utils")
+    if quiet:
+        # Probing indices that don't exist makes each Windows backend print a
+        # page of warnings; the list we print is the useful answer.
+        level = cv2.utils.logging.getLogLevel()
+        cv2.utils.logging.setLogLevel(cv2.utils.logging.LOG_LEVEL_SILENT)
     found = []
-    for i in range(max_index):
-        cap = cv2.VideoCapture(i, cv2.CAP_V4L2)
-        if cap.isOpened():
-            ok, _ = cap.read()
-            if ok:
-                found.append(i)
-        cap.release()
+    try:
+        for i in range(max_index):
+            cap = open_capture(i)
+            if cap.isOpened():
+                ok, _ = cap.read()
+                if ok:
+                    found.append(i)
+            cap.release()
+    finally:
+        if quiet:
+            cv2.utils.logging.setLogLevel(level)
     return found
