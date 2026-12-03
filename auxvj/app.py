@@ -16,7 +16,7 @@ import numpy as np
 
 from . import palette
 from .analysis import FOLD_HI, FOLD_LO, Analyzer, Features, parse_bpm_range
-from .config import Config, list_presets
+from .config import USER_CONFIG_DIR, Config, list_presets
 from .config import save as save_preset
 from .audio import (list_monitor_sources, list_wasapi_loopbacks, make_source,
                     parse_channels)
@@ -1217,9 +1217,10 @@ def build_parser() -> argparse.ArgumentParser:
     a("--clean", action="store_true", help="shorthand for --hud off")
 
     a("--config", "-c", default=None, metavar="FILE|NAME",
-      help="load a preset (a path, or a name in ~/.config/aux or presets/)")
+      help=f"load a preset (a path, or a name in {USER_CONFIG_DIR} or presets/)")
     a("--save-config", default=None, metavar="FILE",
-      help="where the `w` key writes the preset (default: live.toml)")
+      help=f"where the `w` key writes the preset (default: live.toml in "
+           f"{USER_CONFIG_DIR})")
     a("--list-presets", action="store_true", help="list available presets and exit")
 
     a("--probe", nargs="?", type=float, const=20.0, default=None,
@@ -1374,7 +1375,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.list_presets:
         presets = list_presets()
         if not presets:
-            print("no presets found in ~/.config/aux or presets/")
+            print(f"no presets found in {USER_CONFIG_DIR} or presets/")
         for name, path in presets:
             print(f"  {name:<18} {path}")
         return 0

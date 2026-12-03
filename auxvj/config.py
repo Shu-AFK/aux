@@ -12,11 +12,24 @@ third-party dependency for either direction.
 from __future__ import annotations
 
 import os
+import sys
 import tomllib
 from typing import Any
 
+
+def _user_config_dir() -> str:
+    """Where personal presets live: ~/.config/aux, or on Windows
+    %APPDATA%\\auxvj -- AUX is a reserved device name there, which no folder
+    can take, so ~/.config/aux cannot be created at all."""
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA") or os.path.expanduser(r"~\AppData\Roaming")
+        return os.path.join(base, "auxvj")
+    return os.path.expanduser("~/.config/aux")
+
+
+USER_CONFIG_DIR = _user_config_dir()
 CONFIG_DIRS = [
-    os.path.expanduser("~/.config/aux"),
+    USER_CONFIG_DIR,
     os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "presets"),
 ]
 
@@ -196,6 +209,6 @@ def save(path: str, data: dict) -> str:
         path = os.path.join(CONFIG_DIRS[0], path)
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     body = "\n".join(_emit(data)).rstrip() + "\n"
-    with open(path, "w") as fh:
+    with open(path, "w", encoding="utf-8") as fh:   # tomllib reads UTF-8
         fh.write(HEADER + "\n" + body)
     return path

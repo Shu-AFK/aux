@@ -444,7 +444,10 @@ Press **`w`** at any time to write the current look back out: grid size,
 palette, brightness, FX, which scene you are on, all of it. It saves to
 `~/.config/aux/live.toml` unless you pass `--save-config`.
 
-Presets are searched in `~/.config/aux/` and the repository's `presets/`.
+Presets are searched in `~/.config/aux/` and the repository's `presets/`. On
+Windows the personal folder is `%APPDATA%\auxvj` instead
+(`C:\Users\<you>\AppData\Roaming\auxvj`): `AUX` is a reserved device name
+there, which no folder can take.
 Anything on the command line beats the config, so `--config myset --cols 220`
 does what you would expect.
 

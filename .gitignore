@@ -59,8 +59,8 @@ docs/*.tmp.png
 
 # --- aux: local presets -----------------------------------------------------
 # presets/default.toml is tracked as the documented example. Presets written by
-# the `w` key normally land in ~/.config/aux, but if you save one into the
-# repository these keep it local.
+# the `w` key normally land in ~/.config/aux (%APPDATA%\auxvj on Windows), but
+# if you save one into the repository these keep it local.
 /live.toml
 /*.local.toml
 presets/*.local.toml
