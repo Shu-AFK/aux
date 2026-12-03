@@ -35,6 +35,8 @@ drop = "flash"       # the moment a drop lands
 
 [audio]
 target = ""          # empty = the monitor of your default sink
+device = ""          # Windows: part of an output's name, e.g. "Kontrol S3";
+                     # empty = the Windows default output
 sensitivity = 1.0
 
 [camera]

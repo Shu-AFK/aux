@@ -34,6 +34,7 @@ ARG_MAP = {
     "look.ramp": "ramp",
     "look.hud": "hud",
     "audio.target": "target",
+    "audio.device": "device",
     "audio.sensitivity": "sensitivity",
     "camera.index": "camera",
     "scenes.start": "scene",
@@ -106,7 +107,7 @@ class Config:
                 continue
             if getattr(args, dest) != parser.get_default(dest):
                 continue                      # explicitly set on the command line
-            if dest == "target" and val == "":
+            if dest in ("target", "device") and val == "":
                 continue
             setattr(args, dest, val)
 

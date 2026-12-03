@@ -18,7 +18,8 @@ from . import palette
 from .analysis import Analyzer, Features
 from .config import Config, list_presets
 from .config import save as save_preset
-from .audio import list_monitor_sources, make_source
+from .audio import (list_monitor_sources, list_wasapi_loopbacks, make_source,
+                    parse_channels)
 from .camera import Camera, list_cameras
 from .canvas import Canvas
 from .glyphs import RAMPS, GlyphAtlas, find_font
@@ -95,6 +96,7 @@ class App:
         self._fx_saved: dict[str, float] = {}
         self.status_msg = ""
         self.status_until = 0.0
+        self._audio_error_shown = False
 
     # -- setup -----------------------------------------------------------
     def init_pygame(self) -> None:
@@ -156,7 +158,7 @@ class App:
 
     def init_audio(self) -> None:
         self.source = make_source(self.args.audio, target=self.args.target,
-                                  device=self.args.device)
+                                  device=self.args.device, channels=self.args.channels)
         # Verify before starting. Falling back to a microphone without saying so
         # would mean the visuals follow the room instead of the mix.
         verify = getattr(self.source, "verify", None)
@@ -367,9 +369,9 @@ class App:
             print(f"[aux] {self.recorder.error}", file=sys.stderr)
             self.recorder = None
 
-    def notify(self, msg: str) -> None:
+    def notify(self, msg: str, seconds: float = 1.6) -> None:
         self.status_msg = msg
-        self.status_until = time.monotonic() + 1.6
+        self.status_until = time.monotonic() + seconds
 
     def set_scene(self, i: int, fade: bool = True, announce: bool = True,
                   style: str | None = None) -> None:
@@ -576,6 +578,8 @@ class App:
         mode = getattr(self.scene, "mode", "")
         sec = f.section
         src = self.source.name
+        if getattr(self.source, "endpoint", None):
+            src += f"<{self.source.label}>"
         if self.source.error:
             src += " ERR"
         elif f.silent:
@@ -879,7 +883,12 @@ class App:
             },
             "transitions": {"style": self.trans_style, "drop": self.trans_drop},
             "audio": {
-                "target": str(getattr(self.source, "target", "") or ""),
+                # `target` is a PulseAudio source name; other backends name
+                # their device in `device`, so a Windows preset never hands
+                # Linux a source that cannot exist there.
+                "target": (str(getattr(self.source, "target", "") or "")
+                           if self.source.name == "pulse" else ""),
+                "device": str(self.args.device or ""),
                 "sensitivity": round(float(self.analyzer.sensitivity), 3),
             },
             "camera": {
@@ -977,6 +986,13 @@ class App:
             if len(self._fps_hist) > 60:
                 self._fps_hist.pop(0)
 
+            if self.source.error and not self._audio_error_shown:
+                # The capture thread can die mid-set (controller unplugged).
+                # Say so where the DJ is looking; the visuals keep running.
+                self._audio_error_shown = True
+                print(f"[audio] {self.source.error}", file=sys.stderr)
+                self.notify(f"AUDIO LOST: {self.source.error}"[:70], seconds=15.0)
+
             f = self.analyzer.get()
             self._apply_section(f)
             self._auto_switch(f)
@@ -1021,12 +1037,19 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=KEYS_HELP,
     )
     a = p.add_argument
-    a("--audio", default="auto", choices=["auto", "pulse", "sounddevice", "silent"],
-      help="audio backend (default: auto)")
+    a("--audio", default="auto",
+      choices=["auto", "pulse", "wasapi", "sounddevice", "silent"],
+      help="audio backend (default: auto = pulse on Linux, wasapi on Windows)")
     a("--target", default=None,
       help="source to record; defaults to the monitor of the default sink, "
            "i.e. exactly what the speakers are playing")
-    a("--device", default=None, help="sounddevice device index or name")
+    a("--device", default=None,
+      help="Windows: part of the name of the output whose loopback to record, "
+           "e.g. \"Kontrol S3\" (default: the Windows default output). "
+           "sounddevice: input index or name")
+    a("--channels", type=channels_arg, default=None, metavar="A,B",
+      help="Windows: 1-based channels of that output to analyse (default 1,2, the "
+           "master on a Kontrol S3; 3,4 is the headphone cue)")
     a("--sensitivity", type=float, default=1.0, help="audio reactivity gain (default 1.0)")
 
     a("--camera", type=int, default=0, help="camera index (default 0)")
@@ -1105,21 +1128,50 @@ scene mixer (two decks and a crossfader):
 """
 
 
+def channels_arg(spec: str) -> tuple[int, int]:
+    try:
+        return parse_channels(spec)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc))
+
+
+def list_audio_windows() -> None:
+    try:
+        loopbacks, default = list_wasapi_loopbacks()
+    except ImportError:
+        print("PyAudioWPatch is not installed (pip install -r requirements.txt)")
+        return
+    print("WASAPI outputs (aux records their loopback: what the device plays):")
+    for d in loopbacks:
+        name = d["name"].removesuffix(" [Loopback]")
+        mark = "  <- default output, recorded without --device" if name == default else ""
+        print(f"  {name:<44} {int(d['maxInputChannels'])} ch  "
+              f"{float(d['defaultSampleRate']):.0f} Hz{mark}")
+    print("choose one with --device \"<part of the name>\"; channels with --channels 1,2")
+
+
 def run_probe(args) -> int:
     """Terminal-only meter. Verifies capture, levels and beat tracking without
     involving the display at all -- the first thing to run when something looks
     wrong, and the quickest way to confirm it is hearing the mix."""
     import time
 
-    source = make_source(args.audio, target=args.target, device=args.device)
+    source = make_source(args.audio, target=args.target, device=args.device,
+                         channels=args.channels)
     verify = getattr(source, "verify", None)
     if verify is not None:
         problem = verify()
         if problem:
             print(f"[audio] {problem}", file=sys.stderr)
             return 2
-    tgt = getattr(source, "target", None)
-    print(f"listening to: {tgt or source.name}")
+    endpoint = getattr(source, "endpoint", None)
+    if endpoint:
+        print(f"listening to: {endpoint}  channels {source.channels[0]},{source.channels[1]}"
+              f" of {source.native_channels}  {source.native_rate} Hz -> {source.samplerate} Hz")
+    else:
+        tgt = getattr(source, "target", None)
+        print(f"listening to: {tgt or source.name}")
+
     if hasattr(source, "is_monitor") and not source.is_monitor:
         print("WARNING: not a monitor source -- this is probably a microphone.",
               file=sys.stderr)
@@ -1160,7 +1212,12 @@ def run_probe(args) -> int:
     if silent_for > 3.0 or f.rms <= 0.0:
         print("FAIL: no audio detected. Is something actually playing, and is")
         print("      the sink above the one your music is going to?")
-        print("      Check `pactl get-default-sink` and ./aux --list-audio")
+        if sys.platform == "win32":
+            print("      Without --device aux records the Windows default output. If")
+            print("      your DJ software plays through its own interface, name it,")
+            print("      e.g. --device \"Kontrol S3\" (see --list-audio).")
+        else:
+            print("      Check `pactl get-default-sink` and ./aux --list-audio")
         return 1
     print(f"OK: audio captured. last tempo {f.bpm:.1f} BPM "
           f"(confidence {f.bpm_confidence:.0%})")
@@ -1195,6 +1252,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.probe is not None:
         return run_probe(args)
 
+    if args.list_audio and sys.platform == "win32":
+        list_audio_windows()
+        return 0
     if args.list_audio:
         print("PipeWire sources (monitors capture what the speakers play):")
         for n in list_monitor_sources():
@@ -1222,7 +1282,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[aux] grid {app.cols}x{app.rows}  cell {app.atlas.cell_w}x{app.atlas.cell_h}"
           f"  font {os.path.basename(app.font_path or 'sysfont')}")
     print(f"[aux] scenes: {', '.join(s.name for s in app.scenes)}")
-    tgt = getattr(app.source, "target", None)
+    tgt = getattr(app.source, "endpoint", None) or getattr(app.source, "target", None)
     print(f"[aux] audio: {app.source.name}" + (f"  <- {tgt}" if tgt else ""))
     if args.record:
         app.toggle_recording()
