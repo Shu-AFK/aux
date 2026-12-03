@@ -15,7 +15,7 @@ import time
 import numpy as np
 
 from . import palette
-from .analysis import Analyzer, Features
+from .analysis import FOLD_HI, FOLD_LO, Analyzer, Features, parse_bpm_range
 from .config import Config, list_presets
 from .config import save as save_preset
 from .audio import (list_monitor_sources, list_wasapi_loopbacks, make_source,
@@ -174,7 +174,8 @@ class App:
                   f"monitor source -- this is probably a microphone, not the mix.",
                   file=sys.stderr)
         self.source.start()
-        self.analyzer = Analyzer(self.source, sensitivity=self.args.sensitivity)
+        self.analyzer = Analyzer(self.source, sensitivity=self.args.sensitivity,
+                                 bpm_range=self.args.bpm_range)
         self.analyzer.start()
 
     def init_camera(self) -> None:
@@ -792,6 +793,12 @@ class App:
         sens = cfg.get("audio.sensitivity")
         if sens is not None:
             self.analyzer.sensitivity = float(sens)
+        rng = cfg.get("audio.bpm_range")
+        if rng is not None:
+            try:
+                self.analyzer.fold_lo, self.analyzer.fold_hi = parse_bpm_range(rng)
+            except ValueError as exc:
+                print(f"[config] {exc}", file=sys.stderr)
 
         fx_on = cfg.get("look.fx.enabled")
         if fx_on is not None:
@@ -890,6 +897,7 @@ class App:
                            if self.source.name == "pulse" else ""),
                 "device": str(self.args.device or ""),
                 "sensitivity": round(float(self.analyzer.sensitivity), 3),
+                "bpm_range": f"{self.analyzer.fold_lo:g}-{self.analyzer.fold_hi:g}",
             },
             "camera": {
                 "enabled": bool(self.camera is not None), "index": int(self.args.camera),
@@ -1051,6 +1059,9 @@ def build_parser() -> argparse.ArgumentParser:
       help="Windows: 1-based channels of that output to analyse (default 1,2, the "
            "master on a Kontrol S3; 3,4 is the headphone cue)")
     a("--sensitivity", type=float, default=1.0, help="audio reactivity gain (default 1.0)")
+    a("--bpm-range", default=None, metavar="LO-HI",
+      help=f"one-octave range the tempo is reported in (default "
+           f"{FOLD_LO:g}-{FOLD_HI:g}; e.g. 95-190 for drum & bass)")
 
     a("--camera", type=int, default=0, help="camera index (default 0)")
     a("--no-camera", action="store_true", help="never open a camera")
@@ -1178,7 +1189,7 @@ def run_probe(args) -> int:
     print("play something through your speakers now (ctrl-c to stop)\n")
 
     source.start()
-    analyzer = Analyzer(source, sensitivity=args.sensitivity)
+    analyzer = Analyzer(source, sensitivity=args.sensitivity, bpm_range=args.bpm_range)
     analyzer.start()
 
     def bar(v: float, n: int = 14) -> str:
@@ -1248,6 +1259,13 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         cfg.apply_to_args(args, parser)
         print(f"[aux] preset: {cfg.path}")
+
+    # Parsed after the preset is applied, so both sources are validated alike.
+    try:
+        args.bpm_range = (parse_bpm_range(args.bpm_range) if args.bpm_range is not None
+                          else (FOLD_LO, FOLD_HI))
+    except ValueError as exc:
+        parser.error(str(exc))
 
     if args.probe is not None:
         return run_probe(args)

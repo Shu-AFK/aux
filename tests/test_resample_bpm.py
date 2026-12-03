@@ -59,7 +59,8 @@ class _Clock:
         return self.now
 
 
-def detected_bpm(native: np.ndarray, native_rate: int, resample: bool = True) -> float:
+def detected_bpm(native: np.ndarray, native_rate: int, resample: bool = True,
+                 bpm_range: tuple[float, float] = (analysis.FOLD_LO, analysis.FOLD_HI)) -> float:
     """Feed audio through the resampler and the Analyzer, hop by hop."""
     source = AudioSource(seconds=SECONDS + 2)
     rs = LinearResampler(native_rate, SAMPLE_RATE, 2)
@@ -75,7 +76,7 @@ def detected_bpm(native: np.ndarray, native_rate: int, resample: bool = True) ->
     real_time = analysis.time
     analysis.time = clock                         # module-level `time` used by _process
     try:
-        an = analysis.Analyzer(source)
+        an = analysis.Analyzer(source, bpm_range=bpm_range)
         ring = source.ring
         end = analysis.WINDOW
         while end <= ring.total:
@@ -102,6 +103,25 @@ def test_without_resampling_tempo_is_wrong():
     """Guard that the test can fail: 44.1 kHz read as 48 kHz is ~8.8% fast."""
     bpm = detected_bpm(click_track(44100), 44100, resample=False)
     assert abs(bpm - BPM * SAMPLE_RATE / 44100) < 2.0, bpm
+
+
+def test_bpm_range_selects_the_octave():
+    """187 BPM folds to 93.5 in the default range and stays 187 in 95-190."""
+    track = click_track(44100, bpm=187.0)
+    assert abs(detected_bpm(track, 44100) - 93.5) <= 0.5
+    bpm = detected_bpm(track, 44100, bpm_range=analysis.parse_bpm_range("95-190"))
+    assert abs(bpm - 187.0) <= 0.5, bpm
+
+
+def test_parse_bpm_range():
+    assert analysis.parse_bpm_range("95-190") == (95.0, 190.0)
+    assert analysis.parse_bpm_range([85, 170]) == (85.0, 170.0)
+    for bad in ("100-150", "60-200", "190-95", "fast", "10-20"):
+        try:
+            analysis.parse_bpm_range(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {bad!r}")
 
 
 def test_resampler_is_block_size_independent():

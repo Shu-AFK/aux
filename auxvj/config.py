@@ -36,6 +36,7 @@ ARG_MAP = {
     "audio.target": "target",
     "audio.device": "device",
     "audio.sensitivity": "sensitivity",
+    "audio.bpm_range": "bpm_range",
     "camera.index": "camera",
     "scenes.start": "scene",
     "scenes.switch_phrases": "switch_phrases",

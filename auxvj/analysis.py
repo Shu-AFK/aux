@@ -30,7 +30,7 @@ ENVELOPE_LEN = 512                     # ~5.5 s of onset history
 STRUCTURE_RATE = 4.0                   # structure updates per second
 STRUCTURE_SMOOTH = 0.009               # per-hop EMA, ~1.2 s time constant
 MIN_BPM, MAX_BPM = 60.0, 200.0
-FOLD_LO, FOLD_HI = 88.0, 176.0   # canonical tempo range
+FOLD_LO, FOLD_HI = 88.0, 176.0   # canonical tempo range (default; see parse_bpm_range)
 #: (harmonic, weight) pairs for the comb score.
 COMB_WEIGHTS = ((1, 1.0), (2, 0.6), (3, 0.4), (4, 0.25))
 
@@ -85,6 +85,42 @@ class Features:
         return float(getattr(self, name, 0.0))
 
 
+def parse_bpm_range(spec) -> tuple[float, float]:
+    """'95-190' or [95, 190] -> (95.0, 190.0), validated.
+
+    Tempo is only known up to an octave: the onset envelope of a 187 BPM
+    track also scores well at 93.5. The analyser settles this by folding every
+    estimate into one octave, [LO, HI), so the range decides which reading of
+    a track wins -- 88-176 shows 187 as 93.5, 95-190 shows it as 187.
+
+    That only works if the range is one octave wide. With HI < 2*LO, tempos
+    between HI and 2*LO have no octave inside the range and the fold leaves
+    them stranded outside it, flickering between readings. With HI > 2*LO,
+    tempos between LO and HI/2 fit twice and the half/double ambiguity the
+    fold exists to settle comes back. Both are rejected; a few percent of
+    slack is allowed so round numbers like 85-170 or 95-190 work.
+    """
+    if isinstance(spec, (list, tuple)):
+        parts = list(spec)
+    else:
+        parts = str(spec).replace(" ", "").split("-")
+    try:
+        lo, hi = (float(p) for p in parts)
+    except (TypeError, ValueError):
+        raise ValueError(f"tempo range must look like 88-176, got {spec!r}")
+    if not 30.0 <= lo < hi <= 300.0:
+        raise ValueError(f"tempo range {lo:g}-{hi:g} must satisfy 30 <= LO < HI <= 300")
+    ratio = hi / lo
+    if not 1.95 <= ratio <= 2.05:
+        raise ValueError(
+            f"tempo range {lo:g}-{hi:g} must span one octave (HI = 2 x LO, e.g. "
+            f"{lo:g}-{2 * lo:g}). "
+            + ("Narrower ranges leave tempos with no octave inside them."
+               if ratio < 1.95 else
+               "Wider ranges bring back half/double-time confusion."))
+    return lo, hi
+
+
 def _log_edges(n: int, lo: float, hi: float, sr: int, nfft: int) -> list[tuple[int, int]]:
     freqs = np.logspace(np.log10(lo), np.log10(hi), n + 1)
     bins = np.round(freqs / (sr / nfft)).astype(int)
@@ -97,9 +133,11 @@ def _log_edges(n: int, lo: float, hi: float, sr: int, nfft: int) -> list[tuple[i
 
 
 class Analyzer:
-    def __init__(self, source: AudioSource, sensitivity: float = 1.0):
+    def __init__(self, source: AudioSource, sensitivity: float = 1.0,
+                 bpm_range: tuple[float, float] = (FOLD_LO, FOLD_HI)):
         self.source = source
         self.sensitivity = sensitivity
+        self.fold_lo, self.fold_hi = bpm_range
         self.features = Features()
         self._lock = threading.Lock()
         self._running = False
@@ -341,8 +379,7 @@ class Analyzer:
             # err<0: onset arrived after the beat -> beat clock is early.
             self._next_beat -= err * 0.12
 
-    @staticmethod
-    def _fold(bpm: np.ndarray) -> np.ndarray:
+    def _fold(self, bpm: np.ndarray) -> np.ndarray:
         """Collapse octave errors into one canonical range.
 
         128 house, 140 techno and 174 dnb all survive this unchanged; only
@@ -350,8 +387,8 @@ class Analyzer:
         """
         out = np.asarray(bpm, np.float64).copy()
         for _ in range(4):
-            out = np.where(out < FOLD_LO, out * 2.0, out)
-            out = np.where(out >= FOLD_HI, out / 2.0, out)
+            out = np.where(out < self.fold_lo, out * 2.0, out)
+            out = np.where(out >= self.fold_hi, out / 2.0, out)
         return out
 
     def _estimate_bpm(self) -> None:
