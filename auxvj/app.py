@@ -581,7 +581,12 @@ class App:
         src = self.source.name
         if getattr(self.source, "endpoint", None):
             src += f"<{self.source.label}>"
-        if self.source.error:
+        state = getattr(self.source, "state", "live")
+        if state == "reconnecting":
+            src += " RECONNECTING"
+        elif state == "waiting":
+            src += " (no signal, retrying)"
+        elif self.source.error:
             src += " ERR"
         elif f.silent:
             src += " (silent)"
@@ -998,8 +1003,19 @@ class App:
                 # The capture thread can die mid-set (controller unplugged).
                 # Say so where the DJ is looking; the visuals keep running.
                 self._audio_error_shown = True
-                print(f"[audio] {self.source.error}", file=sys.stderr)
-                self.notify(f"AUDIO LOST: {self.source.error}"[:70], seconds=15.0)
+                retrying = getattr(self.source, "state", "") == "reconnecting"
+                if not retrying:
+                    print(f"[audio] {self.source.error}", file=sys.stderr)
+                self.notify(("AUDIO LOST, reconnecting..." if retrying else
+                             f"AUDIO LOST: {self.source.error}")[:70], seconds=15.0)
+            elif (getattr(self.source, "state", "") == "reconnecting"
+                  and time.monotonic() > self.status_until):
+                # Keep the message up for as long as the outage lasts, even
+                # with the HUD in `min`.
+                self.notify("AUDIO LOST, reconnecting...", seconds=2.0)
+            elif self._audio_error_shown and not self.source.error:
+                self._audio_error_shown = False
+                self.notify(f"audio back: {getattr(self.source, 'label', '')}", seconds=4.0)
 
             f = self.analyzer.get()
             self._apply_section(f)

@@ -404,6 +404,11 @@ def list_wasapi_loopbacks() -> tuple[list[dict], str | None]:
         pa.terminate()
 
 
+#: How long a loopback may deliver nothing before the stream is reopened, and
+#: how often a lost device is looked for again.
+RETRY_SECONDS = 2.0
+
+
 class WasapiLoopbackSource(AudioSource):
     """Windows: record the loopback of a WASAPI render endpoint.
 
@@ -420,6 +425,14 @@ class WasapiLoopbackSource(AudioSource):
     4-out DJ controller is the master, so the visuals never react to what the
     DJ is pre-listening on the cue -- and converted to 48 kHz before they
     reach the ring buffer.
+
+    It also survives the device being unplugged or the DJ software being
+    restarted mid-set. PortAudio only re-enumerates devices when it is fully
+    re-initialised, so a stream that has died or gone quiet is closed and the
+    output is looked up again every RETRY_SECONDS until it is back: the named
+    one, or whatever is the default output by then. Silence is written
+    meanwhile, so the visuals rest instead of freezing. `state` tells the HUD
+    which of this is happening.
     """
 
     name = "wasapi"
@@ -429,10 +442,14 @@ class WasapiLoopbackSource(AudioSource):
                  **kw):
         super().__init__(**kw)
         self.target = device            # what the user asked for, if anything
-        self.channels = channels
+        self._want_channels = channels  # None = pick per endpoint
+        self.channels: tuple[int, int] | None = channels
         self.endpoint: str | None = None
         self.native_rate = 0
         self.native_channels = 0
+        #: "live" (audio arriving), "waiting" (endpoint present but silent, e.g.
+        #: Traktor closed) or "reconnecting" (endpoint gone or failed to open).
+        self.state = "live"
         self._index: int | None = None
         self._checked = False
         self._problem: str | None = None
@@ -449,6 +466,12 @@ class WasapiLoopbackSource(AudioSource):
         return self._problem
 
     def _resolve(self) -> str | None:
+        """Pick the endpoint: the named one, or the current default output.
+
+        Also runs on every reconnect, so without a name aux follows the
+        default output if it changed meanwhile -- as the Linux default sink
+        monitor would on the next start.
+        """
         try:
             loopbacks, default = list_wasapi_loopbacks()
         except ImportError:
@@ -476,28 +499,59 @@ class WasapiLoopbackSource(AudioSource):
             if chosen is None:
                 return (f"no loopback for the default output {default!r}. "
                         f"Outputs:\n  {names}")
+            if self.endpoint and _endpoint_name(chosen) != self.endpoint:
+                print(f"[audio] default output is now {_endpoint_name(chosen)!r}; "
+                      f"following it", file=sys.stderr)
+        return self._adopt(chosen)
 
+    def _adopt(self, chosen: dict) -> str | None:
+        """Take over an endpoint's index, rate and channel layout.
+
+        All of these are read afresh on every reconnect: the device may come
+        back with a new index, or at a different rate if it was reconfigured.
+        """
         self.endpoint = _endpoint_name(chosen)
         self._index = int(chosen["index"])
         self.native_channels = int(chosen["maxInputChannels"])
         self.native_rate = int(round(float(chosen["defaultSampleRate"])))
         if self.native_channels < 1:
             return f"{self.endpoint!r} reports no channels"
-        if self.channels is None:
-            self.channels = (1, 2) if self.native_channels >= 2 else (1, 1)
+        self.channels = self._want_channels or ((1, 2) if self.native_channels >= 2 else (1, 1))
         if max(self.channels) > self.native_channels:
             return (f"--channels {self.channels[0]},{self.channels[1]} but "
                     f"{self.endpoint!r} only has {self.native_channels} channels")
         return None
 
     def _run(self) -> None:
-        import queue
-        import time
-
         problem = self.verify()
         if problem:
             self.error = problem
             return
+        while self._running:
+            outcome = self._capture()
+            if not self._running:
+                break
+            if outcome != "idle":
+                # Lost or failed to open: give the device time to come back.
+                self.state = "reconnecting"
+                self._write_silence(RETRY_SECONDS)
+            while self._running:
+                problem = self._resolve()
+                if problem is None:
+                    break
+                if self.error is None:
+                    print(f"[audio] ERROR: {problem} -- retrying every "
+                          f"{RETRY_SECONDS:g}s", file=sys.stderr)
+                self.state = "reconnecting"
+                self.error = problem
+                self._write_silence(RETRY_SECONDS)
+
+    def _capture(self) -> str:
+        """Stream until stopped, lost or idle. Returns 'stopped', 'lost',
+        'failed' or 'idle'. The stream is always closed on return."""
+        import queue
+        import time
+
         import pyaudiowpatch as pyaudio
 
         pick = [c - 1 for c in self.channels]
@@ -518,31 +572,46 @@ class WasapiLoopbackSource(AudioSource):
                              frames_per_buffer=512, stream_callback=callback)
             stream.start_stream()
         except Exception as exc:
+            self.state = "reconnecting"
             self.error = f"could not open loopback of {self.endpoint!r}: {exc}"
             print(f"[audio] {self.error}", file=sys.stderr)
             self._close(pa, stream)
-            self._fill_silence()
-            return
+            return "failed"
 
-        last = time.monotonic()
+        if self.error:
+            print(f"[audio] reconnected to {self.endpoint!r}", file=sys.stderr)
+        self.error = None
+        if self.state != "live":
+            self.state = "waiting"      # open, but nothing heard yet
+        last_data = last_fill = time.monotonic()
+        outcome = "stopped"
         while self._running:
             try:
                 data = chunks.get(timeout=0.05)
             except queue.Empty:
                 if not stream.is_active():
+                    self.state = "reconnecting"
                     self.error = (f"lost {self.endpoint!r} (unplugged, or the "
                                   f"driver reset the device)")
-                    print(f"[audio] ERROR: {self.error}", file=sys.stderr)
+                    print(f"[audio] ERROR: {self.error} -- retrying every "
+                          f"{RETRY_SECONDS:g}s", file=sys.stderr)
+                    outcome = "lost"
                     break
                 # A loopback stream delivers nothing at all while the endpoint
                 # renders nothing. Feed the clock real silence so the analyser
                 # keeps running and the visuals settle instead of freezing on
                 # the last frame of the track.
                 now = time.monotonic()
-                if now - last >= 0.1:
-                    self.ring.write(np.zeros((int((now - last) * self.samplerate),
+                if now - last_fill >= 0.1:
+                    self.ring.write(np.zeros((int((now - last_fill) * self.samplerate),
                                               CHANNELS), np.float32))
-                    last = now
+                    last_fill = now
+                if now - last_data >= RETRY_SECONDS:
+                    # Nothing rendered for a while: the DJ software was probably
+                    # closed. Reopen in case it comes back on a fresh session.
+                    self.state = "waiting"
+                    outcome = "idle"
+                    break
                 continue
             arr = np.frombuffer(data, dtype=np.float32)
             n = len(arr) // nch
@@ -550,11 +619,11 @@ class WasapiLoopbackSource(AudioSource):
                 continue
             frames = arr[: n * nch].reshape(n, nch)[:, pick]
             self.ring.write(resampler.process(frames))
-            last = time.monotonic()
+            last_data = last_fill = time.monotonic()
+            self.state = "live"
 
         self._close(pa, stream)
-        if self._running:
-            self._fill_silence()
+        return outcome
 
     @staticmethod
     def _close(pa, stream) -> None:
@@ -568,11 +637,13 @@ class WasapiLoopbackSource(AudioSource):
         except Exception:
             pass
 
-    def _fill_silence(self) -> None:
-        """After a failure, keep time moving so the visuals decay to rest."""
+    def _write_silence(self, seconds: float) -> None:
+        """Keep time moving for `seconds` (or until stopped) so the visuals
+        decay to rest while there is no device to read."""
         import time
         block = np.zeros((1024, CHANNELS), np.float32)
-        while self._running:
+        end = time.monotonic() + seconds
+        while self._running and time.monotonic() < end:
             self.ring.write(block)
             time.sleep(1024 / self.samplerate)
 
