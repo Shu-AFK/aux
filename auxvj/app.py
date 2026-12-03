@@ -26,7 +26,7 @@ from .glyphs import RAMPS, GlyphAtlas, find_font
 from .menu import Menu
 from .postfx import FXConfig, PostFX
 from .recorder import Recorder
-from . import fastops
+from . import fastops, winsys
 from .scenes import SCENE_CLASSES, SCENES_BY_NAME, Context, TextScene, slug
 from .transitions import SECTION_DEFAULTS, STYLE_NAMES, STYLES, Progress, Transitioner
 
@@ -96,6 +96,8 @@ class App:
         self._fx_saved: dict[str, float] = {}
         self.status_msg = ""
         self.status_until = 0.0
+        self._windowed_pos: tuple[int, int] | None = None
+        self._borderless_on: dict | None = None    # display the window covers
         self._audio_error_shown = False
 
     # -- setup -----------------------------------------------------------
@@ -110,12 +112,19 @@ class App:
             os.environ.setdefault(var, "aux")
         if self.args.position:
             os.environ["SDL_VIDEO_WINDOW_POS"] = self.args.position
+        if sys.platform == "win32":
+            # Belt and braces: "fullscreen" is a borderless window on Windows
+            # (see _set_borderless), but should anything ever go exclusive it
+            # must not minimise when the DJ clicks into Traktor.
+            os.environ.setdefault("SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS", "0")
         pygame.init()
         pygame.display.set_caption("aux")
         self._set_mode()
 
     def _set_mode(self) -> None:
         pygame = self.pygame
+        if sys.platform == "win32" and self.fullscreen and self._set_borderless():
+            return
         flags = pygame.RESIZABLE
         size = (self.args.width, self.args.height)
         if self.fullscreen:
@@ -126,6 +135,57 @@ class App:
         except Exception:
             self.screen = pygame.display.set_mode(size, flags)
         self.win_w, self.win_h = self.screen.get_size()
+        if sys.platform == "win32":
+            if self._windowed_pos is not None:      # back from borderless
+                winsys.move_window(self._hwnd(), *self._windowed_pos)
+            elif self._borderless_on is not None:
+                # Started borderless, so there is no old spot to go back to.
+                # Centre on that display: left where it is, the title bar
+                # would sit above the top edge, out of reach.
+                d = self._borderless_on
+                w, h = self.win_w, self.win_h
+                winsys.move_window(self._hwnd(), d["x"] + (d["w"] - w) // 2,
+                                   d["y"] + (d["h"] - h) // 2)
+            self._windowed_pos = None
+            self._borderless_on = None
+            pygame.mouse.set_visible(True)
+
+    def _set_borderless(self) -> bool:
+        """Windows fullscreen: a borderless window covering display N exactly.
+
+        Exclusive fullscreen belongs to whichever window has focus. During a
+        set the focus is in Traktor on the laptop screen, and an exclusive
+        window on the projector then minimises, or flickers through a mode
+        change, every time the DJ touches the other screen. A borderless
+        window the size of the display looks identical and simply stays put.
+        Returns False (and leaves the window as it was) if display N is not
+        connected, rather than covering the DJ's own screen.
+        """
+        pygame = self.pygame
+        n = self.args.display
+        screens = winsys.displays()
+        if not 0 <= n < len(screens) or screens[n]["x"] is None:
+            print(f"[display] display {n} not found ({len(screens)} connected); staying "
+                  f"windowed. See --list-displays.", file=sys.stderr)
+            self.notify(f"display {n} not connected")
+            self.fullscreen = False
+            return False
+        d = screens[n]
+        if pygame.display.get_surface() is None:
+            # First window: create it in place, so it never flashes up over
+            # the DJ's screen on its way to the projector.
+            os.environ["SDL_VIDEO_WINDOW_POS"] = f"{d['x']},{d['y']}"
+        elif self._windowed_pos is None:
+            self._windowed_pos = winsys.window_position(self._hwnd())
+        self.screen = pygame.display.set_mode((d["w"], d["h"]), pygame.NOFRAME)
+        winsys.move_window(self._hwnd(), d["x"], d["y"])
+        self._borderless_on = d
+        self.win_w, self.win_h = self.screen.get_size()
+        pygame.mouse.set_visible(False)
+        return True
+
+    def _hwnd(self) -> int:
+        return int(self.pygame.display.get_wm_info()["window"])
 
     def init_render(self) -> None:
         font_path = self.args.font or find_font()
@@ -1095,9 +1155,12 @@ def build_parser() -> argparse.ArgumentParser:
     a("--width", type=int, default=1280)
     a("--height", type=int, default=720)
     a("--fullscreen", "-f", action="store_true")
-    a("--display", type=int, default=0, help="monitor index for fullscreen")
+    a("--display", type=int, default=0,
+      help="monitor index for fullscreen (see --list-displays)")
     a("--position", default=None, help="windowed position as X,Y")
-    a("--fps", type=int, default=60)
+    a("--fps", type=int, default=30 if sys.platform == "win32" else 60,
+      help="frame-rate cap (default 60; 30 on Windows, to leave the CPU to the "
+           "DJ software)")
 
     a("--scene", default=None, help="starting scene name")
     a("--palette", default="synthwave", help="starting palette")
@@ -1130,6 +1193,8 @@ def build_parser() -> argparse.ArgumentParser:
            "that capture and beat detection work (default 20s)")
     a("--list-audio", action="store_true", help="list audio sources and exit")
     a("--list-cameras", action="store_true", help="list working cameras and exit")
+    a("--list-displays", action="store_true",
+      help="list displays with their index, resolution and position, and exit")
     a("--list-scenes", action="store_true", help="list scenes, palettes, ramps and exit")
     return p
 
@@ -1254,7 +1319,20 @@ def run_probe(args) -> int:
     return 0
 
 
+def list_displays() -> None:
+    import pygame
+    pygame.display.init()
+    for d in winsys.displays():
+        pos = f"at {d['x']},{d['y']}" if d["x"] is not None else ""
+        print(f"  {d['index']}: {d['w']}x{d['h']} @ {d['hz']} Hz  {pos:<14} {d['name']}")
+    print("fullscreen on one with:  --fullscreen --display N")
+    pygame.display.quit()
+
+
 def main(argv: list[str] | None = None) -> int:
+    # Before anything can touch the display: at 125 % scaling an unaware
+    # process gets virtualised sizes and a blurry, stretched window.
+    winsys.enable_dpi_awareness()
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -1295,6 +1373,9 @@ def main(argv: list[str] | None = None) -> int:
             mark = "  <- monitor" if n.endswith(".monitor") else ""
             print(f"  {n}{mark}")
         return 0
+    if args.list_displays:
+        list_displays()
+        return 0
     if args.list_cameras:
         cams = list_cameras()
         print("working cameras:", ", ".join(map(str, cams)) if cams else "none")
@@ -1305,6 +1386,8 @@ def main(argv: list[str] | None = None) -> int:
         print("ramps:   ", ", ".join(RAMP_NAMES))
         return 0
 
+    if winsys.lower_priority():
+        print("[aux] running at below-normal priority, so the DJ software always wins")
     app = App(args)
     app.config = cfg
     app.init_pygame()

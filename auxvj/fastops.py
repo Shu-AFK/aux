@@ -9,6 +9,8 @@ missing -- just at a lower frame rate.
 
 from __future__ import annotations
 
+import sys
+
 import numpy as np
 
 try:
@@ -18,6 +20,13 @@ try:
 except Exception:  # pragma: no cover
     cv2 = None
     HAVE_CV2 = False
+
+if HAVE_CV2 and sys.platform == "win32":
+    # Measured on Windows (i7-11800H): with its default pool OpenCV kept ~6
+    # cores busy for the same frame rate one core delivers -- the per-frame
+    # calls are too small to split, and the idle workers spin. Next to DJ
+    # software that is CPU stolen for nothing.
+    cv2.setNumThreads(1)
 
 
 def upscale_nearest(a: np.ndarray, fy: int, fx: int) -> np.ndarray:
