@@ -35,7 +35,12 @@ drop = "flash"       # the moment a drop lands
 
 [audio]
 target = ""          # empty = the monitor of your default sink
+device = ""          # Windows: part of an output's name, e.g. "Kontrol S3";
+                     # empty = the Windows default output
 sensitivity = 1.0
+# Tempo is shown in this one-octave range (HI = 2 x LO). 88-176 reads a
+# 187 BPM track as 93.5; use "95-190" for drum & bass and hardcore.
+bpm_range = "88-176"
 
 [camera]
 enabled = true

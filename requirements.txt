@@ -2,3 +2,4 @@ numpy>=2.0
 pygame-ce>=2.5
 sounddevice>=0.5
 opencv-python-headless>=4.9
+PyAudioWPatch>=0.2.12; sys_platform == "win32"

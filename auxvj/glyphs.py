@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 
 import numpy as np
 import pygame
@@ -84,6 +85,35 @@ def find_font() -> str | None:
     ):
         if os.path.exists(p):
             return p
+    if sys.platform == "win32":
+        return _find_windows_font()
+    return None
+
+
+#: Windows has no fontconfig. File names of good monospace faces, best first:
+#: Cascadia (ships with Windows Terminal, often installed per user), then
+#: Consolas and Lucida Console, which every Windows install has.
+WINDOWS_FONT_FILES = [
+    "CaskaydiaMonoNerdFont-Regular.ttf", "CascadiaMono.ttf", "CascadiaCode.ttf",
+    "JetBrainsMono-Regular.ttf", "consola.ttf", "lucon.ttf",
+]
+
+
+def _find_windows_font() -> str | None:
+    """Look in the per-user and the system font folders.
+
+    Without this pygame falls back to its bundled sans-serif, which is not
+    monospaced, and every column of the grid comes out ragged.
+    """
+    dirs = [
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "Windows", "Fonts"),
+        os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts"),
+    ]
+    for name in WINDOWS_FONT_FILES:
+        for d in dirs:
+            path = os.path.join(d, name)
+            if os.path.isfile(path):
+                return path
     return None
 
 

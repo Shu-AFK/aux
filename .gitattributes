@@ -1,0 +1,3 @@
+# Windows batch files must keep CRLF line endings, whatever the clone platform:
+# cmd.exe misparses some LF-only scripts.
+*.bat text eol=crlf

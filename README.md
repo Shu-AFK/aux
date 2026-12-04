@@ -244,6 +244,9 @@ falls behind, frames are **dropped rather than allowed to block the render
 loop**: a stuttering recording is a nuisance, stuttering visuals in front of a
 room are not. The HUD shows elapsed time and the dropped count while recording.
 
+On Windows the audio is written by aux itself and muxed when you stop; see
+[Recording on Windows](#recording-on-windows).
+
 Requires `ffmpeg`. At a 160x51 grid, 30 fps recording with x264 `veryfast` runs
 alongside 60 fps output with frames to spare; raise `--rec-fps` or drop
 `--rec-scale` if your machine has the headroom.
@@ -441,7 +444,10 @@ Press **`w`** at any time to write the current look back out: grid size,
 palette, brightness, FX, which scene you are on, all of it. It saves to
 `~/.config/aux/live.toml` unless you pass `--save-config`.
 
-Presets are searched in `~/.config/aux/` and the repository's `presets/`.
+Presets are searched in `~/.config/aux/` and the repository's `presets/`. On
+Windows the personal folder is `%APPDATA%\auxvj` instead
+(`C:\Users\<you>\AppData\Roaming\auxvj`): `AUX` is a reserved device name
+there, which no folder can take.
 Anything on the command line beats the config, so `--config myset --cols 220`
 does what you would expect.
 
@@ -474,18 +480,113 @@ Harder, colder ones for techno: `concrete blood void rust`
 
 Ramps: `classic blocks long tech shade binary dots minimal`
 
-## Later: Windows
+## Windows + Traktor
 
-The audio layer sits behind a source interface, and the Windows path is already
-written: WASAPI loopback on the default output device, which is the same idea as
-the Linux sink monitor.
+Everything above works on Windows too: scenes, rendering, presets, controls.
+What differs is how the music gets in, how the window reaches a projector or
+TV, and how aux shares one laptop with the DJ software. The examples use
+Traktor Pro with a Kontrol S3, but any DJ software that plays through a WASAPI
+device works the same way.
 
 ```bat
-py -m auxvj --audio sounddevice
+setup.bat          :: once: creates .venv and installs dependencies
+run-aux.bat        :: start (not aux.bat: AUX is a reserved name on Windows)
 ```
 
-Everything else, meaning scenes, rendering and controls, is platform
-independent. The only Linux specific piece is the `parec` capture backend.
+You need Python 3.12 (`winget install Python.Python.3.12`) and, for recording,
+ffmpeg on the PATH (`winget install ffmpeg`).
+
+### Traktor setup
+
+* **Preferences > Audio Setup:** Audio Device = *Traktor Kontrol S3*, driver
+  **WASAPI** (shared). aux listens to what Windows mixes into the device; ASIO
+  bypasses that mixer entirely, so with ASIO there is nothing to hear.
+* **Preferences > Output Routing:** Mixing Mode **Internal**, Output Master
+  **1/2**, Output Monitor **3/4**.
+
+### How it hears the music
+
+On Windows aux records the *loopback* of an output device, the Windows
+equivalent of the Linux sink monitor: exactly what that device plays. Like on
+Linux, by default that is **the default output**. A DJ controller is usually
+not the default output, though (the laptop speakers or an HDMI screen often
+are), so name the device your DJ software plays through:
+
+```bat
+run-aux.bat --list-audio                 :: outputs, channels, sample rates
+run-aux.bat --device "Kontrol S3"        :: record that output (part of its name)
+run-aux.bat --probe --device "Kontrol S3"  :: terminal meter, as on Linux
+```
+
+or put it in your preset, so you never have to type it:
+
+```toml
+[audio]
+device = "Kontrol S3"
+```
+
+* aux analyses channels **1/2**, which on a 4-out controller like the S3 is the
+  master, so pre-listening on the cue (3/4) never moves the visuals.
+  `--channels 3,4` picks others.
+* The S3 runs at 44.1 kHz. The audio is converted to 48 kHz before analysis;
+  without that, every tempo would read about 9% fast.
+* If the device is unplugged or Traktor is closed, aux keeps running, shows
+  `RECONNECTING` (or `no signal, retrying`) and picks the device up again by
+  itself, checking every two seconds. Without `--device` it follows whatever
+  the default output is by then.
+* `--bpm-range 95-190` shows drum & bass at full tempo (see
+  [Known limitations](#known-limitations)).
+
+Only output devices are ever considered. It never opens a microphone unless you
+ask for one with `--audio sounddevice`, and then the HUD flags it `!MIC?`.
+
+### Projector or TV
+
+1. Plug it in and press `Win+P` > **Extend**.
+2. Find its number:
+
+   ```bat
+   run-aux.bat --list-displays
+   ```
+
+3. Start on it:
+
+   ```bat
+   run-aux.bat --device "Kontrol S3" --fullscreen --display 1
+   ```
+
+On Windows "fullscreen" is a borderless window laid exactly over that display,
+not exclusive fullscreen, so clicking into Traktor on the laptop screen never
+minimises it or makes it flicker. If the display is not connected, aux stays
+in a window instead of covering your screen. `f` toggles as usual. aux is DPI
+aware, so 125 % display scaling does not blur or misplace it.
+
+### Sharing the laptop with Traktor
+
+Traktor's audio comes first. On Windows aux runs at below-normal priority, caps
+itself at 30 fps, and keeps OpenCV to one thread (its default pool kept six
+cores busy for no extra frames). With 100 columns that is about 30 fps for
+under one core of an i7-11800H while Traktor plays. If you must choose, lower
+`--cols` or the frame rate; never the other way round.
+
+### Recording on Windows
+
+`r` works as on Linux, with one difference under the hood: ffmpeg cannot read a
+WASAPI loopback, so aux writes the audio itself, at the device's own sample
+rate, to a WAV next to the video, and muxes the two when you stop. That takes a
+few seconds in the background (the HUD says `saving recording...`); quitting
+waits for it.
+
+### Checklist before a gig
+
+1. `run-aux.bat --list-audio` shows the S3 with 4 channels.
+2. `run-aux.bat --probe 60 --device "Kontrol S3"` with a track playing: bars
+   move, BPM matches Traktor.
+3. Cue a track on headphones only, channel fader down: the bars stay empty.
+4. `run-aux.bat --device "Kontrol S3" --fullscreen --display 1`: the picture
+   fills the projector and stays there while you work in Traktor.
+5. Unplug and replug the S3: `RECONNECTING`, then the visuals come back.
+6. A ten second recording with `r` plays back with sound, in sync.
 
 > **Why is the Python package `auxvj` and not `aux`?** `AUX` is a reserved DOS
 > device name, so Windows refuses to create a file or directory called `aux`,
@@ -522,8 +623,10 @@ processing as the visuals, so it is a genuine sample of the output:
   track's onset pattern genuinely repeats every 1.5 beats. Beat *phase* is
   corrected against onsets continuously, so the visuals stay on the beat even
   when the number drifts.
-* **Tempo is folded into 88 to 176 BPM**, so a genuine 85 BPM hip hop track
-  reports as 170 and pulses double time.
+* **Tempo is folded into 88 to 176 BPM** by default, so a genuine 85 BPM hip
+  hop track reports as 170 and pulses double time, and 187 BPM drum & bass as
+  93.5. Move the octave with `--bpm-range` (or `audio.bpm_range` in a preset),
+  e.g. `70-140` or `95-190`.
 * **Tempo wobbles during breakdowns.** With no kick there is no beat to track.
   It recovers within a bar or two of the drop, confidence drops accordingly, and
   the HUD shows it.

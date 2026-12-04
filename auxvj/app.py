@@ -15,17 +15,18 @@ import time
 import numpy as np
 
 from . import palette
-from .analysis import Analyzer, Features
-from .config import Config, list_presets
+from .analysis import FOLD_HI, FOLD_LO, Analyzer, Features, parse_bpm_range
+from .config import USER_CONFIG_DIR, Config, list_presets
 from .config import save as save_preset
-from .audio import list_monitor_sources, make_source
+from .audio import (list_monitor_sources, list_wasapi_loopbacks, make_source,
+                    parse_channels)
 from .camera import Camera, list_cameras
 from .canvas import Canvas
 from .glyphs import RAMPS, GlyphAtlas, find_font
 from .menu import Menu
 from .postfx import FXConfig, PostFX
 from .recorder import Recorder
-from . import fastops
+from . import fastops, winsys
 from .scenes import SCENE_CLASSES, SCENES_BY_NAME, Context, TextScene, slug
 from .transitions import SECTION_DEFAULTS, STYLE_NAMES, STYLES, Progress, Transitioner
 
@@ -95,6 +96,10 @@ class App:
         self._fx_saved: dict[str, float] = {}
         self.status_msg = ""
         self.status_until = 0.0
+        self._windowed_pos: tuple[int, int] | None = None
+        self._borderless_on: dict | None = None    # display the window covers
+        self._audio_error_shown = False
+        self._finishing: list[Recorder] = []      # Windows: still muxing
 
     # -- setup -----------------------------------------------------------
     def init_pygame(self) -> None:
@@ -108,12 +113,19 @@ class App:
             os.environ.setdefault(var, "aux")
         if self.args.position:
             os.environ["SDL_VIDEO_WINDOW_POS"] = self.args.position
+        if sys.platform == "win32":
+            # Belt and braces: "fullscreen" is a borderless window on Windows
+            # (see _set_borderless), but should anything ever go exclusive it
+            # must not minimise when the DJ clicks into Traktor.
+            os.environ.setdefault("SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS", "0")
         pygame.init()
         pygame.display.set_caption("aux")
         self._set_mode()
 
     def _set_mode(self) -> None:
         pygame = self.pygame
+        if sys.platform == "win32" and self.fullscreen and self._set_borderless():
+            return
         flags = pygame.RESIZABLE
         size = (self.args.width, self.args.height)
         if self.fullscreen:
@@ -124,6 +136,57 @@ class App:
         except Exception:
             self.screen = pygame.display.set_mode(size, flags)
         self.win_w, self.win_h = self.screen.get_size()
+        if sys.platform == "win32":
+            if self._windowed_pos is not None:      # back from borderless
+                winsys.move_window(self._hwnd(), *self._windowed_pos)
+            elif self._borderless_on is not None:
+                # Started borderless, so there is no old spot to go back to.
+                # Centre on that display: left where it is, the title bar
+                # would sit above the top edge, out of reach.
+                d = self._borderless_on
+                w, h = self.win_w, self.win_h
+                winsys.move_window(self._hwnd(), d["x"] + (d["w"] - w) // 2,
+                                   d["y"] + (d["h"] - h) // 2)
+            self._windowed_pos = None
+            self._borderless_on = None
+            pygame.mouse.set_visible(True)
+
+    def _set_borderless(self) -> bool:
+        """Windows fullscreen: a borderless window covering display N exactly.
+
+        Exclusive fullscreen belongs to whichever window has focus. During a
+        set the focus is in Traktor on the laptop screen, and an exclusive
+        window on the projector then minimises, or flickers through a mode
+        change, every time the DJ touches the other screen. A borderless
+        window the size of the display looks identical and simply stays put.
+        Returns False (and leaves the window as it was) if display N is not
+        connected, rather than covering the DJ's own screen.
+        """
+        pygame = self.pygame
+        n = self.args.display
+        screens = winsys.displays()
+        if not 0 <= n < len(screens) or screens[n]["x"] is None:
+            print(f"[display] display {n} not found ({len(screens)} connected); staying "
+                  f"windowed. See --list-displays.", file=sys.stderr)
+            self.notify(f"display {n} not connected")
+            self.fullscreen = False
+            return False
+        d = screens[n]
+        if pygame.display.get_surface() is None:
+            # First window: create it in place, so it never flashes up over
+            # the DJ's screen on its way to the projector.
+            os.environ["SDL_VIDEO_WINDOW_POS"] = f"{d['x']},{d['y']}"
+        elif self._windowed_pos is None:
+            self._windowed_pos = winsys.window_position(self._hwnd())
+        self.screen = pygame.display.set_mode((d["w"], d["h"]), pygame.NOFRAME)
+        winsys.move_window(self._hwnd(), d["x"], d["y"])
+        self._borderless_on = d
+        self.win_w, self.win_h = self.screen.get_size()
+        pygame.mouse.set_visible(False)
+        return True
+
+    def _hwnd(self) -> int:
+        return int(self.pygame.display.get_wm_info()["window"])
 
     def init_render(self) -> None:
         font_path = self.args.font or find_font()
@@ -156,7 +219,7 @@ class App:
 
     def init_audio(self) -> None:
         self.source = make_source(self.args.audio, target=self.args.target,
-                                  device=self.args.device)
+                                  device=self.args.device, channels=self.args.channels)
         # Verify before starting. Falling back to a microphone without saying so
         # would mean the visuals follow the room instead of the mix.
         verify = getattr(self.source, "verify", None)
@@ -172,7 +235,8 @@ class App:
                   f"monitor source -- this is probably a microphone, not the mix.",
                   file=sys.stderr)
         self.source.start()
-        self.analyzer = Analyzer(self.source, sensitivity=self.args.sensitivity)
+        self.analyzer = Analyzer(self.source, sensitivity=self.args.sensitivity,
+                                 bpm_range=self.args.bpm_range)
         self.analyzer.start()
 
     def init_camera(self) -> None:
@@ -344,7 +408,13 @@ class App:
     def toggle_recording(self) -> None:
         if self.recorder is not None and self.recorder.active:
             path = self.recorder.stop()
-            if self.recorder.error:
+            if self.recorder.finishing:
+                # Windows: video and audio are being muxed on a thread.
+                self._finishing.append(self.recorder)
+                self.notify("saving recording...")
+                print(f"[aux] finishing {os.path.basename(path or '')} in the background"
+                      f"  ({self.recorder.frames} frames, {self.recorder.dropped} dropped)")
+            elif self.recorder.error:
                 self.notify(f"rec error: {self.recorder.error}"[:60])
                 print(f"[aux] recording failed: {self.recorder.error}", file=sys.stderr)
             else:
@@ -358,18 +428,37 @@ class App:
             w, h, fps=self.args.rec_fps,
             audio_target=getattr(self.source, "target", None),
             out_dir=self.args.rec_dir, scale=self.args.rec_scale,
+            audio_source=self.source,
         )
         if self.recorder.start():
             self.notify("recording")
             print(f"[aux] recording to {self.recorder.path}")
+            if self.recorder.mux is not None and self.recorder.mux.warning:
+                print(f"[aux] WARNING: {self.recorder.mux.warning}", file=sys.stderr)
         else:
             self.notify(f"rec failed: {self.recorder.error}"[:60])
             print(f"[aux] {self.recorder.error}", file=sys.stderr)
             self.recorder = None
 
-    def notify(self, msg: str) -> None:
+    def _check_finished_recordings(self) -> None:
+        for rec in [r for r in self._finishing if not r.finishing]:
+            self._finishing.remove(rec)
+            self._report_saved(rec)
+
+    def _report_saved(self, rec: Recorder) -> None:
+        mux = rec.mux
+        if mux is not None and mux.error:
+            self.notify(f"rec error: {mux.error}"[:60], seconds=6.0)
+            print(f"[aux] recording failed: {mux.error}", file=sys.stderr)
+            return
+        if mux is not None and mux.warning:
+            print(f"[aux] WARNING: {mux.warning}", file=sys.stderr)
+        self.notify(f"saved {os.path.basename(rec.path or '')}")
+        print(f"[aux] recording saved to {rec.path}")
+
+    def notify(self, msg: str, seconds: float = 1.6) -> None:
         self.status_msg = msg
-        self.status_until = time.monotonic() + 1.6
+        self.status_until = time.monotonic() + seconds
 
     def set_scene(self, i: int, fade: bool = True, announce: bool = True,
                   style: str | None = None) -> None:
@@ -576,7 +665,14 @@ class App:
         mode = getattr(self.scene, "mode", "")
         sec = f.section
         src = self.source.name
-        if self.source.error:
+        if getattr(self.source, "endpoint", None):
+            src += f"<{self.source.label}>"
+        state = getattr(self.source, "state", "live")
+        if state == "reconnecting":
+            src += " RECONNECTING"
+        elif state == "waiting":
+            src += " (no signal, retrying)"
+        elif self.source.error:
             src += " ERR"
         elif f.silent:
             src += " (silent)"
@@ -788,6 +884,12 @@ class App:
         sens = cfg.get("audio.sensitivity")
         if sens is not None:
             self.analyzer.sensitivity = float(sens)
+        rng = cfg.get("audio.bpm_range")
+        if rng is not None:
+            try:
+                self.analyzer.fold_lo, self.analyzer.fold_hi = parse_bpm_range(rng)
+            except ValueError as exc:
+                print(f"[config] {exc}", file=sys.stderr)
 
         fx_on = cfg.get("look.fx.enabled")
         if fx_on is not None:
@@ -879,8 +981,14 @@ class App:
             },
             "transitions": {"style": self.trans_style, "drop": self.trans_drop},
             "audio": {
-                "target": str(getattr(self.source, "target", "") or ""),
+                # `target` is a PulseAudio source name; other backends name
+                # their device in `device`, so a Windows preset never hands
+                # Linux a source that cannot exist there.
+                "target": (str(getattr(self.source, "target", "") or "")
+                           if self.source.name == "pulse" else ""),
+                "device": str(self.args.device or ""),
                 "sensitivity": round(float(self.analyzer.sensitivity), 3),
+                "bpm_range": f"{self.analyzer.fold_lo:g}-{self.analyzer.fold_hi:g}",
             },
             "camera": {
                 "enabled": bool(self.camera is not None), "index": int(self.args.camera),
@@ -970,12 +1078,32 @@ class App:
                     self.args.width, self.args.height = ev.w, ev.h
                     self._relayout()
 
+            self._check_finished_recordings()
+
             now = time.monotonic()
             dt = min(0.1, now - last)
             last = now
             self._fps_hist.append(max(dt, 1e-4))
             if len(self._fps_hist) > 60:
                 self._fps_hist.pop(0)
+
+            if self.source.error and not self._audio_error_shown:
+                # The capture thread can die mid-set (controller unplugged).
+                # Say so where the DJ is looking; the visuals keep running.
+                self._audio_error_shown = True
+                retrying = getattr(self.source, "state", "") == "reconnecting"
+                if not retrying:
+                    print(f"[audio] {self.source.error}", file=sys.stderr)
+                self.notify(("AUDIO LOST, reconnecting..." if retrying else
+                             f"AUDIO LOST: {self.source.error}")[:70], seconds=15.0)
+            elif (getattr(self.source, "state", "") == "reconnecting"
+                  and time.monotonic() > self.status_until):
+                # Keep the message up for as long as the outage lasts, even
+                # with the HUD in `min`.
+                self.notify("AUDIO LOST, reconnecting...", seconds=2.0)
+            elif self._audio_error_shown and not self.source.error:
+                self._audio_error_shown = False
+                self.notify(f"audio back: {getattr(self.source, 'label', '')}", seconds=4.0)
 
             f = self.analyzer.get()
             self._apply_section(f)
@@ -1002,7 +1130,14 @@ class App:
     def shutdown(self) -> None:
         if self.recorder is not None and self.recorder.active:
             path = self.recorder.stop()
-            print(f"[aux] recording saved to {path}")
+            if self.recorder.finishing:
+                self._finishing.append(self.recorder)
+            else:
+                print(f"[aux] recording saved to {path}")
+        for rec in self._finishing:
+            print(f"[aux] finishing {os.path.basename(rec.path or '')}...")
+            rec.mux.wait()
+            self._report_saved(rec)
         try:
             self.analyzer.stop()
             self.source.stop()
@@ -1021,13 +1156,23 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=KEYS_HELP,
     )
     a = p.add_argument
-    a("--audio", default="auto", choices=["auto", "pulse", "sounddevice", "silent"],
-      help="audio backend (default: auto)")
+    a("--audio", default="auto",
+      choices=["auto", "pulse", "wasapi", "sounddevice", "silent"],
+      help="audio backend (default: auto = pulse on Linux, wasapi on Windows)")
     a("--target", default=None,
       help="source to record; defaults to the monitor of the default sink, "
            "i.e. exactly what the speakers are playing")
-    a("--device", default=None, help="sounddevice device index or name")
+    a("--device", default=None,
+      help="Windows: part of the name of the output whose loopback to record, "
+           "e.g. \"Kontrol S3\" (default: the Windows default output). "
+           "sounddevice: input index or name")
+    a("--channels", type=channels_arg, default=None, metavar="A,B",
+      help="Windows: 1-based channels of that output to analyse (default 1,2, the "
+           "master on a Kontrol S3; 3,4 is the headphone cue)")
     a("--sensitivity", type=float, default=1.0, help="audio reactivity gain (default 1.0)")
+    a("--bpm-range", default=None, metavar="LO-HI",
+      help=f"one-octave range the tempo is reported in (default "
+           f"{FOLD_LO:g}-{FOLD_HI:g}; e.g. 95-190 for drum & bass)")
 
     a("--camera", type=int, default=0, help="camera index (default 0)")
     a("--no-camera", action="store_true", help="never open a camera")
@@ -1045,9 +1190,12 @@ def build_parser() -> argparse.ArgumentParser:
     a("--width", type=int, default=1280)
     a("--height", type=int, default=720)
     a("--fullscreen", "-f", action="store_true")
-    a("--display", type=int, default=0, help="monitor index for fullscreen")
+    a("--display", type=int, default=0,
+      help="monitor index for fullscreen (see --list-displays)")
     a("--position", default=None, help="windowed position as X,Y")
-    a("--fps", type=int, default=60)
+    a("--fps", type=int, default=30 if sys.platform == "win32" else 60,
+      help="frame-rate cap (default 60; 30 on Windows, to leave the CPU to the "
+           "DJ software)")
 
     a("--scene", default=None, help="starting scene name")
     a("--palette", default="synthwave", help="starting palette")
@@ -1069,9 +1217,10 @@ def build_parser() -> argparse.ArgumentParser:
     a("--clean", action="store_true", help="shorthand for --hud off")
 
     a("--config", "-c", default=None, metavar="FILE|NAME",
-      help="load a preset (a path, or a name in ~/.config/aux or presets/)")
+      help=f"load a preset (a path, or a name in {USER_CONFIG_DIR} or presets/)")
     a("--save-config", default=None, metavar="FILE",
-      help="where the `w` key writes the preset (default: live.toml)")
+      help=f"where the `w` key writes the preset (default: live.toml in "
+           f"{USER_CONFIG_DIR})")
     a("--list-presets", action="store_true", help="list available presets and exit")
 
     a("--probe", nargs="?", type=float, const=20.0, default=None,
@@ -1080,6 +1229,8 @@ def build_parser() -> argparse.ArgumentParser:
            "that capture and beat detection work (default 20s)")
     a("--list-audio", action="store_true", help="list audio sources and exit")
     a("--list-cameras", action="store_true", help="list working cameras and exit")
+    a("--list-displays", action="store_true",
+      help="list displays with their index, resolution and position, and exit")
     a("--list-scenes", action="store_true", help="list scenes, palettes, ramps and exit")
     return p
 
@@ -1105,28 +1256,57 @@ scene mixer (two decks and a crossfader):
 """
 
 
+def channels_arg(spec: str) -> tuple[int, int]:
+    try:
+        return parse_channels(spec)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc))
+
+
+def list_audio_windows() -> None:
+    try:
+        loopbacks, default = list_wasapi_loopbacks()
+    except ImportError:
+        print("PyAudioWPatch is not installed (pip install -r requirements.txt)")
+        return
+    print("WASAPI outputs (aux records their loopback: what the device plays):")
+    for d in loopbacks:
+        name = d["name"].removesuffix(" [Loopback]")
+        mark = "  <- default output, recorded without --device" if name == default else ""
+        print(f"  {name:<44} {int(d['maxInputChannels'])} ch  "
+              f"{float(d['defaultSampleRate']):.0f} Hz{mark}")
+    print("choose one with --device \"<part of the name>\"; channels with --channels 1,2")
+
+
 def run_probe(args) -> int:
     """Terminal-only meter. Verifies capture, levels and beat tracking without
     involving the display at all -- the first thing to run when something looks
     wrong, and the quickest way to confirm it is hearing the mix."""
     import time
 
-    source = make_source(args.audio, target=args.target, device=args.device)
+    source = make_source(args.audio, target=args.target, device=args.device,
+                         channels=args.channels)
     verify = getattr(source, "verify", None)
     if verify is not None:
         problem = verify()
         if problem:
             print(f"[audio] {problem}", file=sys.stderr)
             return 2
-    tgt = getattr(source, "target", None)
-    print(f"listening to: {tgt or source.name}")
+    endpoint = getattr(source, "endpoint", None)
+    if endpoint:
+        print(f"listening to: {endpoint}  channels {source.channels[0]},{source.channels[1]}"
+              f" of {source.native_channels}  {source.native_rate} Hz -> {source.samplerate} Hz")
+    else:
+        tgt = getattr(source, "target", None)
+        print(f"listening to: {tgt or source.name}")
+
     if hasattr(source, "is_monitor") and not source.is_monitor:
         print("WARNING: not a monitor source -- this is probably a microphone.",
               file=sys.stderr)
     print("play something through your speakers now (ctrl-c to stop)\n")
 
     source.start()
-    analyzer = Analyzer(source, sensitivity=args.sensitivity)
+    analyzer = Analyzer(source, sensitivity=args.sensitivity, bpm_range=args.bpm_range)
     analyzer.start()
 
     def bar(v: float, n: int = 14) -> str:
@@ -1160,7 +1340,12 @@ def run_probe(args) -> int:
     if silent_for > 3.0 or f.rms <= 0.0:
         print("FAIL: no audio detected. Is something actually playing, and is")
         print("      the sink above the one your music is going to?")
-        print("      Check `pactl get-default-sink` and ./aux --list-audio")
+        if sys.platform == "win32":
+            print("      Without --device aux records the Windows default output. If")
+            print("      your DJ software plays through its own interface, name it,")
+            print("      e.g. --device \"Kontrol S3\" (see --list-audio).")
+        else:
+            print("      Check `pactl get-default-sink` and ./aux --list-audio")
         return 1
     print(f"OK: audio captured. last tempo {f.bpm:.1f} BPM "
           f"(confidence {f.bpm_confidence:.0%})")
@@ -1170,14 +1355,27 @@ def run_probe(args) -> int:
     return 0
 
 
+def list_displays() -> None:
+    import pygame
+    pygame.display.init()
+    for d in winsys.displays():
+        pos = f"at {d['x']},{d['y']}" if d["x"] is not None else ""
+        print(f"  {d['index']}: {d['w']}x{d['h']} @ {d['hz']} Hz  {pos:<14} {d['name']}")
+    print("fullscreen on one with:  --fullscreen --display N")
+    pygame.display.quit()
+
+
 def main(argv: list[str] | None = None) -> int:
+    # Before anything can touch the display: at 125 % scaling an unaware
+    # process gets virtualised sizes and a blurry, stretched window.
+    winsys.enable_dpi_awareness()
     parser = build_parser()
     args = parser.parse_args(argv)
 
     if args.list_presets:
         presets = list_presets()
         if not presets:
-            print("no presets found in ~/.config/aux or presets/")
+            print(f"no presets found in {USER_CONFIG_DIR} or presets/")
         for name, path in presets:
             print(f"  {name:<18} {path}")
         return 0
@@ -1192,14 +1390,27 @@ def main(argv: list[str] | None = None) -> int:
         cfg.apply_to_args(args, parser)
         print(f"[aux] preset: {cfg.path}")
 
+    # Parsed after the preset is applied, so both sources are validated alike.
+    try:
+        args.bpm_range = (parse_bpm_range(args.bpm_range) if args.bpm_range is not None
+                          else (FOLD_LO, FOLD_HI))
+    except ValueError as exc:
+        parser.error(str(exc))
+
     if args.probe is not None:
         return run_probe(args)
 
+    if args.list_audio and sys.platform == "win32":
+        list_audio_windows()
+        return 0
     if args.list_audio:
         print("PipeWire sources (monitors capture what the speakers play):")
         for n in list_monitor_sources():
             mark = "  <- monitor" if n.endswith(".monitor") else ""
             print(f"  {n}{mark}")
+        return 0
+    if args.list_displays:
+        list_displays()
         return 0
     if args.list_cameras:
         cams = list_cameras()
@@ -1211,6 +1422,8 @@ def main(argv: list[str] | None = None) -> int:
         print("ramps:   ", ", ".join(RAMP_NAMES))
         return 0
 
+    if winsys.lower_priority():
+        print("[aux] running at below-normal priority, so the DJ software always wins")
     app = App(args)
     app.config = cfg
     app.init_pygame()
@@ -1222,7 +1435,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[aux] grid {app.cols}x{app.rows}  cell {app.atlas.cell_w}x{app.atlas.cell_h}"
           f"  font {os.path.basename(app.font_path or 'sysfont')}")
     print(f"[aux] scenes: {', '.join(s.name for s in app.scenes)}")
-    tgt = getattr(app.source, "target", None)
+    tgt = getattr(app.source, "endpoint", None) or getattr(app.source, "target", None)
     print(f"[aux] audio: {app.source.name}" + (f"  <- {tgt}" if tgt else ""))
     if args.record:
         app.toggle_recording()
